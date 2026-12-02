@@ -69,6 +69,7 @@ const reasonText = (reason: { description?: true; apis: string[] }) =>
   [...(reason.description ? ["설명"] : []), ...(reason.apis.length ? [`API ${reason.apis.slice(0, 2).join(", ")}${reason.apis.length > 2 ? ` 외 ${reason.apis.length - 2}개` : ""}`] : [])].join(" · ");
 
 export type ScenarioPanelProps = {
+  selections?: ScenarioSelections;
   project: ApiProject;
   /** Incremented when the selected scenario tab is clicked again. */
   refreshRequest?: number;
@@ -106,7 +107,10 @@ export type ScenarioPanelProps = {
   composeToolbarSlot?: HTMLElement | null;
 };
 
-export function ScenarioPanel({ project, scope, bridge, onBusy, onRunAction, refreshRequest = 0, onRefreshComplete, specRevision = 0, catalogsByServer, mode = "run", startCreateRequest = 0, editScenarioId, onCreateConsumed, onComposerOpenChange, onUnsavedChange, onCreateScenario, onOpenAi, onAiAskSent, onEditScenario, onExecuteSaved, runSaved, onRunSavedConsumed, openSaved, onOpenSavedConsumed, onBackToScenarios, onOpenSpecs, composeContext, composeToolbarSlot }: ScenarioPanelProps) {
+type SidebarSelection = { kind: "suite"; id: string } | { kind: "scenario"; id: string; revision?: string; inputs?: Record<string, string> };
+export type ScenarioSelections = Map<string, SidebarSelection>;
+
+export function ScenarioPanel({ selections, project, scope, bridge, onBusy, onRunAction, refreshRequest = 0, onRefreshComplete, specRevision = 0, catalogsByServer, mode = "run", startCreateRequest = 0, editScenarioId, onCreateConsumed, onComposerOpenChange, onUnsavedChange, onCreateScenario, onOpenAi, onAiAskSent, onEditScenario, onExecuteSaved, runSaved, onRunSavedConsumed, openSaved, onOpenSavedConsumed, onBackToScenarios, onOpenSpecs, composeContext, composeToolbarSlot }: ScenarioPanelProps) {
   const editorMode = mode === "editor";
   const globalAccess = useGlobalVariableAccess();
   const checkedGlobalRevision = useRef(globalAccess.revision);
@@ -120,6 +124,17 @@ export function ScenarioPanel({ project, scope, bridge, onBusy, onRunAction, ref
   // Scenarios with steps whose API is gone from this environment's specs (a dot in the list).
   const [specWarnings, setSpecWarnings] = useState<Map<string, string>>(new Map());
   const [current, setCurrent] = useState<SavedApiScenario | null>(null);
+  const [localSelections] = useState<ScenarioSelections>(() => new Map());
+  const lastSelections = selections ?? localSelections;
+  const selectionKey = JSON.stringify([project.id, scope.environmentId]);
+  const pendingSelection = useRef(editorMode || openSaved || runSaved ? undefined : lastSelections.get(selectionKey));
+  const selectSuite = (id: string | null) => {
+    pendingSelection.current = undefined;
+    if (id) lastSelections.set(selectionKey, { kind: "suite", id });
+    else if (id === null && current) lastSelections.set(selectionKey, { kind: "scenario", id: current.id });
+    else lastSelections.delete(selectionKey);
+    setSuiteSelection(id);
+  };
   const [source, setSource] = useState("");
   const [scenarioGroupPath, setScenarioGroupPath] = useState<string[]>([]);
   const [bindings, setBindings] = useState<Record<string, string>>({});
@@ -143,6 +158,8 @@ export function ScenarioPanel({ project, scope, bridge, onBusy, onRunAction, ref
   const [composer, setComposer] = useState<{ saved?: SavedApiScenario; scenario?: Scenario } | null>(null);
   const [dirty, setDirty] = useState(false);
   const live = useRef(true);
+  const activeRunId = useRef<string | null>(null);
+  const cancelRun = () => activeRunId.current ? bridge.cancel(scope, activeRunId.current) : undefined;
   const handledRefreshRequest = useRef(refreshRequest);
   const suiteEditingRef = useRef(false);
   const reportSuiteEditing = useCallback((editing: boolean) => { suiteEditingRef.current = editing; }, []);
@@ -157,9 +174,28 @@ export function ScenarioPanel({ project, scope, bridge, onBusy, onRunAction, ref
   }, [dirty, onUnsavedChange]);
   useEffect(() => {
     live.current = true;
-    void bridge.listScenarios(project.id).then(v => { if (live.current) { setSaved(v); setSavedLoaded(true); } }).catch(e => { if (live.current) setError(errorText(e)); });
-    void bridge.listSuites(project.id).then(v => { if (live.current) setSuites(v); }).catch(e => { if (live.current) setError(errorText(e)); });
-    return () => { live.current = false; void bridge.cancel(scope); };
+    let active = true;
+    void bridge.listScenarios(project.id).then(items => {
+      if (!active) return;
+      setSaved(items);
+      setSavedLoaded(true);
+      const selection = pendingSelection.current;
+      if (selection?.kind !== "scenario") return;
+      pendingSelection.current = undefined;
+      const item = items.find(candidate => candidate.id === selection.id);
+      if (item) void load(item);
+      else lastSelections.delete(selectionKey);
+    }).catch(e => { if (active) setError(errorText(e)); });
+    void bridge.listSuites(project.id).then(items => {
+      if (!active) return;
+      setSuites(items);
+      const selection = pendingSelection.current;
+      if (selection?.kind !== "suite") return;
+      pendingSelection.current = undefined;
+      if (items.some(item => item.id === selection.id)) setSuiteSelection(selection.id);
+      else lastSelections.delete(selectionKey);
+    }).catch(e => { if (active) setError(errorText(e)); });
+    return () => { active = false; live.current = false; void cancelRun(); };
   }, []);
   useEffect(() => {
     if (editorMode) return;
@@ -235,7 +271,14 @@ export function ScenarioPanel({ project, scope, bridge, onBusy, onRunAction, ref
     return () => { active = false; };
   }, [specRevision]);
   const load = async (item: SavedApiScenario) => {
-    setComposer(null); setCurrent(item); setSource(item.source); setScenarioGroupPath(item.groupPath ?? []); setDirty(false); setBindings(item.bindings); setInputs({}); setResult(null); setPreview(null); setError(""); setNotice(""); working(true);
+    const previousSelection = lastSelections.get(selectionKey);
+    const restoredInputs = !editorMode && previousSelection?.kind === "scenario" && previousSelection.id === item.id && previousSelection.revision === item.updatedAt ? previousSelection.inputs ?? {} : {};
+    if (!editorMode) {
+      pendingSelection.current = undefined;
+      lastSelections.set(selectionKey, { kind: "scenario", id: item.id, revision: item.updatedAt, inputs: restoredInputs });
+      setSuiteSelection(null);
+    }
+    setComposer(null); setCurrent(item); setSource(item.source); setScenarioGroupPath(item.groupPath ?? []); setDirty(false); setBindings(item.bindings); setInputs(restoredInputs); setResult(null); setPreview(null); setError(""); setNotice(""); working(true);
     const previous = readLastRun(scope.projectId, scope.environmentId, item.id);
     setFocusRequest(null);
     setLastRun(previous); setResult(previous?.result ?? null);
@@ -265,13 +308,14 @@ export function ScenarioPanel({ project, scope, bridge, onBusy, onRunAction, ref
             visibleSuites.splice(Math.min(suites.indexOf(editingSuite), visibleSuites.length), 0, editingSuite);
           }
         } else if (suiteSelection && !nextSuites.some(item => item.id === suiteSelection)) {
-          setSuiteSelection(null);
+          selectSuite(null);
         }
         setSuites(visibleSuites);
 
         if (suiteSelection === null && current) {
           const latest = nextScenarios.find(item => item.id === current.id);
           if (!latest) {
+            lastSelections.delete(selectionKey);
             setCurrent(null); setSource(""); setScenarioGroupPath([]); setPreview(null); setResult(null); setLastRun(null); setBindings({}); setInputs({}); setNotice("열어 둔 시나리오가 다른 곳에서 삭제되었습니다.");
             onRunAction(null);
           } else if (latest.source !== current.source || JSON.stringify(latest.bindings) !== JSON.stringify(current.bindings)) {
@@ -322,12 +366,15 @@ export function ScenarioPanel({ project, scope, bridge, onBusy, onRunAction, ref
     const startedAt = new Date().toISOString();
     try {
       const parsed = Object.fromEntries(Object.entries(preview.scenario.inputs).filter(([key, definition]) => definition.required || inputs[key] !== undefined && inputs[key] !== "").map(([key, definition]) => [key, definition.type === "string" ? inputs[key] ?? "" : JSON.parse(inputs[key] ?? "")])) as Record<string, Json>;
-      const response = await bridge.runScenario(scenarioScope, source, bindings, parsed);
+      const runId = crypto.randomUUID();
+      activeRunId.current = runId;
+      const response = await bridge.runScenario(scenarioScope, source, bindings, parsed, runId);
       rememberResult(response, startedAt);
       if (response.historyWarning && live.current) setNotice(response.historyWarning);
     } catch (e) {
       if (live.current) { setResult(null); setError(e instanceof SyntaxError ? "숫자·불리언·객체·배열 입력은 JSON 형식으로 입력하세요" : errorText(e)); }
     } finally {
+      activeRunId.current = null;
       if (live.current) { working(false); setRunning(false); }
     }
   };
@@ -495,14 +542,14 @@ export function ScenarioPanel({ project, scope, bridge, onBusy, onRunAction, ref
       <Input aria-label="시나리오·스위트 검색" placeholder="이름·그룹·설명·API 검색" value={query} onChange={event => setQuery(event.target.value)} />
       <section className="api-sidebar-section">
         <header><Button className="api-sidebar-section-toggle" aria-expanded={scenariosExpanded} onClick={() => setScenariosExpanded(value => !value)}><span className="api-sidebar-section-label">시나리오</span><Icon name="expand_more" size={18} className="api-sidebar-chevron" /></Button><Button variant="secondary" className="api-sidebar-add" disabled={busy} onClick={openNewScenario}>+ 새 시나리오</Button></header>
-        {scenariosExpanded && <ScenarioSidebarTree kind="scenario" expandAll={Boolean(normalizedQuery)} warnings={specWarnings} reasons={sidebarReasons} items={sidebarScenarios} selectedId={suiteSelection === null ? current?.id : null} disabled={busy} onSelect={item => { setSuiteSelection(null); void load(item); }} emptyAction={onOpenAi && <Button className="api-compose-link api-sidebar-empty-action" disabled={busy} onClick={onOpenAi}>AI 작성 도우미로 만들기 →</Button>} />}
+        {scenariosExpanded && <ScenarioSidebarTree kind="scenario" expandAll={Boolean(normalizedQuery)} warnings={specWarnings} reasons={sidebarReasons} items={sidebarScenarios} selectedId={suiteSelection === null ? current?.id : null} disabled={busy} onSelect={item => { void load(item); }} emptyAction={onOpenAi && <Button className="api-compose-link api-sidebar-empty-action" disabled={busy} onClick={onOpenAi}>AI 작성 도우미로 만들기 →</Button>} />}
       </section>
       <section className="api-sidebar-section api-sidebar-suite-section">
-        <header><Button className="api-sidebar-section-toggle" aria-expanded={suitesExpanded} onClick={() => setSuitesExpanded(value => !value)}><span className="api-sidebar-section-label">스위트</span><Icon name="expand_more" size={18} className="api-sidebar-chevron" /></Button><Button variant="secondary" className="api-sidebar-add" disabled={busy} onClick={() => setSuiteSelection("")}>+ 새 스위트</Button></header>
-        {suitesExpanded && <ScenarioSidebarTree kind="suite" expandAll={Boolean(normalizedQuery)} reasons={sidebarReasons} items={sidebarSuites} selectedId={suiteSelection || null} disabled={busy} onSelect={item => setSuiteSelection(item.id)} />}
+        <header><Button className="api-sidebar-section-toggle" aria-expanded={suitesExpanded} onClick={() => setSuitesExpanded(value => !value)}><span className="api-sidebar-section-label">스위트</span><Icon name="expand_more" size={18} className="api-sidebar-chevron" /></Button><Button variant="secondary" className="api-sidebar-add" disabled={busy} onClick={() => selectSuite("")}>+ 새 스위트</Button></header>
+        {suitesExpanded && <ScenarioSidebarTree kind="suite" expandAll={Boolean(normalizedQuery)} reasons={sidebarReasons} items={sidebarSuites} selectedId={suiteSelection || null} disabled={busy} onSelect={item => selectSuite(item.id)} />}
       </section>
     </aside>
-    {suiteSelection !== null ? <SuitePanel key={`${suiteSelection}:${selectedSuite?.updatedAt ?? "new"}`} project={project} scope={scope} bridge={bridge} scenarios={saved} suites={suites} selectedId={suiteSelection} onSuitesChange={setSuites} onSelectedIdChange={setSuiteSelection} onBusy={working} onEditingChange={reportSuiteEditing} onOpenScenario={id => { if (busy) return; const item = saved.find(scenario => scenario.id === id); if (item) { setSuiteSelection(null); void load(item); } }} /> : <>
+    {suiteSelection !== null ? <SuitePanel key={`${suiteSelection}:${selectedSuite?.updatedAt ?? "new"}`} project={project} scope={scope} bridge={bridge} scenarios={saved} suites={suites} selectedId={suiteSelection} onSuitesChange={setSuites} onSelectedIdChange={selectSuite} onBusy={working} onEditingChange={reportSuiteEditing} onOpenScenario={id => { if (busy) return; const item = saved.find(scenario => scenario.id === id); if (item) { void load(item); } }} /> : <>
     <article className="api-request-panel api-scenario-detail">
       {(current || preview) && (() => {
         const name = preview?.scenario.name ?? current?.name;
@@ -523,6 +570,7 @@ export function ScenarioPanel({ project, scope, bridge, onBusy, onRunAction, ref
               <Button role="menuitem" className="api-scn-menu-item" disabled={!preview} title="이 시나리오를 복사해 새 시나리오로 저장합니다" onClick={() => { close(); void duplicate(current); }}><Icon name="content_copy" size={16} />복제</Button>
               <DeleteAction key={current.id} label="시나리오 삭제" text={<><Icon name="delete" size={16} />시나리오 삭제</>} description={`‘${current.name}’${current.draft ? " 초안" : ""}을 프로젝트에서 삭제합니다. API 명세와 전역변수는 유지됩니다.`} onDelete={async () => {
                 await bridge.deleteScenario(project.id, current.id, current.updatedAt);
+                lastSelections.delete(selectionKey);
                 setSaved(await bridge.listScenarios(project.id)); setCurrent(null); setSource(""); setScenarioGroupPath([]); setDirty(false); setPreview(null); setResult(null); setBindings({}); setInputs({}); setNotice("시나리오를 삭제했습니다."); onRunAction(null);
               }} />
             </>}</MoreMenu>
@@ -557,7 +605,11 @@ export function ScenarioPanel({ project, scope, bridge, onBusy, onRunAction, ref
           {current?.draft && <ScenarioNotice tone="info" title={preview.issues.length === 0
             ? <>현재 검사는 통과했지만 아직 초안으로 저장되어 있습니다. <strong>수정</strong>에서 <strong>저장</strong>을 누르면 실행할 수 있습니다.</>
             : <>초안은 아직 실행할 수 없습니다. <strong>수정</strong>에서 요청값과 검증을 보완한 뒤 <strong>저장</strong>을 누르세요.</>} />}
-          {Object.keys(preview.scenario.inputs).length > 0 && <fieldset className="api-scn-inputs" disabled={busy}><legend>실행 입력</legend><p className="api-field-help">실행할 때만 사용하는 값입니다. 저장된 시나리오에는 원문이 남지 않습니다.</p>{Object.entries(preview.scenario.inputs).map(([key, definition]) => <label key={key}>{key}{definition.required ? " *" : ""} · {definition.type}<Input aria-label={`시나리오 입력 ${key}`} autoComplete="off" type="text" value={inputs[key] ?? ""} onChange={e => setInputs({ ...inputs, [key]: e.target.value })} /></label>)}</fieldset>}
+          {Object.keys(preview.scenario.inputs).length > 0 && <fieldset className="api-scn-inputs" disabled={busy}><legend>실행 입력</legend><p className="api-field-help">실행할 때만 사용하는 값입니다. 저장된 시나리오에는 원문이 남지 않습니다.</p>{Object.entries(preview.scenario.inputs).map(([key, definition]) => <label key={key}>{key}{definition.required ? " *" : ""} · {definition.type}<Input aria-label={`시나리오 입력 ${key}`} autoComplete="off" type="text" value={inputs[key] ?? ""} onChange={e => {
+            const next = { ...inputs, [key]: e.target.value };
+            setInputs(next);
+            if (current) lastSelections.set(selectionKey, { kind: "scenario", id: current.id, revision: current.updatedAt, inputs: next });
+          }} /></label>)}</fieldset>}
         </section>
         {notice && <p role="status" className="api-scn-message">{notice}</p>}{error && <p className="api-warning" role="alert">{error}</p>}
         <ScenarioSteps
@@ -571,7 +623,7 @@ export function ScenarioPanel({ project, scope, bridge, onBusy, onRunAction, ref
           bindings={bindings}
           focusRequest={focusRequest}
           running={running}
-          onStop={() => void bridge.cancel(scope)}
+          onStop={() => void cancelRun()}
           meta={(() => {
             const environment = project.environments.find(e => e.id === scope.environmentId)?.name;
             if (running) return <span>{pendingInput ? `입력 대기 · ${pendingInput.index + 1}/${pendingInput.totalSteps}단계 · ${pendingInput.label ?? pendingInput.name}` : `실행 중 · API ${preview.scenario.steps.length}개를 순서대로 호출합니다`}</span>;
@@ -596,7 +648,7 @@ export function ScenarioPanel({ project, scope, bridge, onBusy, onRunAction, ref
         })()}
       </details>}
     </article>
-    {pendingInput && <RunInputModal key={pendingInput.requestId} request={pendingInput} scope={scenarioScope} bridge={bridge} onSubmitted={() => setPendingInput(null)} onCancel={() => { setPendingInput(null); void bridge.cancel(scope); }} />}</>}
+    {pendingInput && <RunInputModal key={pendingInput.requestId} request={pendingInput} scope={scenarioScope} bridge={bridge} onSubmitted={() => setPendingInput(null)} onCancel={() => { setPendingInput(null); void cancelRun(); }} />}</>}
     <ResizeHandle label="시나리오 목록 폭" container={columnsRef} min={200} max={0.45} onChange={setListWidth} />
   </div>;
 }

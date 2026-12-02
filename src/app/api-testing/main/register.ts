@@ -77,6 +77,7 @@ export function registerApiTesting() {
     decrypt: value => safeStorage.decryptString(Buffer.from(value, "base64")),
   });
   const inputScopeSchema = scopeSchema.omit({ serverId: true });
+  const desktopRuns = new Map<string, { sender: Electron.WebContents; scope: z.infer<typeof inputScopeSchema>; controller: AbortController }>();
   const pendingInputs = new Map<string, {
     sender: Electron.WebContents;
     scope: z.infer<typeof inputScopeSchema>;
@@ -86,9 +87,9 @@ export function registerApiTesting() {
     onDestroyed: () => void;
   }>();
   const sameInputScope = (left: z.infer<typeof inputScopeSchema>, right: z.infer<typeof inputScopeSchema>) => left.projectId === right.projectId && left.environmentId === right.environmentId;
-  const releasePendingInputs = (sender: Electron.WebContents, scope: z.infer<typeof inputScopeSchema>) => {
+  const releasePendingInputs = (sender: Electron.WebContents, scope: z.infer<typeof inputScopeSchema>, runId?: string) => {
     for (const [requestId, pending] of pendingInputs) {
-      if (pending.sender !== sender || !sameInputScope(pending.scope, scope)) continue;
+      if (pending.sender !== sender || !sameInputScope(pending.scope, scope) || (runId && pending.request.runId !== runId)) continue;
       clearTimeout(pending.timeout); sender.removeListener("destroyed", pending.onDestroyed);
       pendingInputs.delete(requestId); pending.resolve(undefined);
     }
@@ -162,8 +163,18 @@ export function registerApiTesting() {
   ipcMain.handle("api-testing:delete-catalog", (_event, scope) => workspace.deleteCatalog(scope));
   ipcMain.handle("api-testing:delete-scenario", (_event, projectId, id, revision) => workspace.deleteScenario(projectId, id, revision));
   ipcMain.handle("api-testing:catalog", (_event, scope) => workspace.getCatalog(scope));
-  ipcMain.handle("api-testing:execute", (_event, scope, key, request) => workspace.execute(scope, z.string().parse(key), request));  ipcMain.handle("api-testing:cancel", async (event, rawScope) => {
+  ipcMain.handle("api-testing:execute", (_event, scope, key, request) => workspace.execute(scope, z.string().parse(key), request));
+  ipcMain.handle("api-testing:cancel", async (event, rawScope, rawRunId) => {
     const scope = scopeSchema.parse(rawScope);
+    if (rawRunId !== undefined) {
+      const runId = z.string().uuid().parse(rawRunId);
+      const run = desktopRuns.get(runId);
+      if (run?.sender === event.sender && sameInputScope(run.scope, scope)) {
+        run.controller.abort();
+        releasePendingInputs(event.sender, scope, runId);
+      }
+      return;
+    }
     await workspace.cancel(scope);
     releasePendingInputs(event.sender, scope);
   });
@@ -192,13 +203,23 @@ export function registerApiTesting() {
   ipcMain.handle("api-testing:preview-scenario", (_event, scope, source, bindings) => workspace.previewScenario(scope, source, bindings));
   ipcMain.handle("api-testing:save-scenario", (_event, scope, source, bindings, revision, metadata) => workspace.saveScenario(scope, source, bindings, revision, metadata));
   ipcMain.handle("api-testing:save-scenario-draft", (_event, scope, source, bindings, revision, metadata) => workspace.saveScenarioDraft(scope, source, bindings, revision, metadata));
-  ipcMain.handle("api-testing:run-scenario", (event, rawScope, source, bindings, inputs) => {
+  ipcMain.handle("api-testing:run-scenario", async (event, rawScope, source, bindings, inputs, rawRunId) => {
     const scope = inputScopeSchema.parse(rawScope);
-    const runId = randomUUID();
-    return workspace.runScenario(scope, source, bindings, inputs, {
-      runId,
-      requestInput: request => requestScenarioInput(event.sender, scope, request),
-    });
+    const runId = rawRunId === undefined ? randomUUID() : z.string().uuid().parse(rawRunId);
+    if (desktopRuns.has(runId)) throw new Error("이미 사용 중인 실행 ID입니다");
+    const controller = new AbortController();
+    desktopRuns.set(runId, { sender: event.sender, scope, controller });
+    const stop = () => controller.abort();
+    event.sender.once("destroyed", stop);
+    try {
+      return await workspace.runScenario(scope, source, bindings, inputs, {
+        runId, signal: controller.signal,
+        requestInput: request => requestScenarioInput(event.sender, scope, request),
+      });
+    } finally {
+      event.sender.removeListener("destroyed", stop);
+      desktopRuns.delete(runId);
+    }
   });
   ipcMain.handle("api-testing:record-blocked-scenario", (_event, scope, id, name) => workspace.recordBlockedScenario(scope, id, name));
   ipcMain.handle("api-testing:get-pending-input", (event, rawScope) => {

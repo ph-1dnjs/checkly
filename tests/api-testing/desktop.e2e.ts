@@ -476,6 +476,12 @@ process.stdin.on("data", chunk => {
     await expect(page.getByRole("heading", { name: "AI 로그인", exact: true })).toBeVisible();
     await expect(page.getByRole("button", { name: /AI 로그인/ })).toBeVisible();
     await expect(page.getByRole("button", { name: /AI 상점 흐름/ })).toBeVisible();
+    await page.getByRole("tab", { name: /^API 문서/ }).click();
+    await page.getByRole("tab", { name: "시나리오", exact: true }).click();
+    await expect(page.getByRole("heading", { name: "AI 로그인", exact: true })).toBeVisible();
+    await page.getByRole("button", { name: "설정", exact: true }).click();
+    await page.getByRole("button", { name: "API 테스트", exact: true }).click();
+    await expect(page.getByRole("heading", { name: "AI 로그인", exact: true })).toBeVisible();
     // A later result with the same name is a new version: it updates the saved scenario by default.
     // Not saving it makes the suite fall back to the saved one, so the suite still saves.
     await writeFile(resultFile, "name: AI 로그인\nserver: 기본 API\nsteps:\n  - { name: 로그인, api: POST /login, body: { loginId: tester } }\n---\nsuite: { name: AI 재사용 흐름, scenarios: [AI 로그인, AI 상품 조회] }\n");
@@ -526,6 +532,8 @@ process.stdin.on("data", chunk => {
     await page.locator('details[aria-label="편집 단계 1"] > summary').click();
     await page.locator('details[aria-label="편집 단계 2"] > summary').click();
     await page.getByLabel("시나리오 이름", { exact: true }).fill("로그인 후 상품 조회");
+    await page.getByRole("button", { name: "설정", exact: true }).click();
+    await expect(page.getByLabel("시나리오 이름", { exact: true })).toHaveValue("로그인 후 상품 조회");
     // The description is prose: the same font as the name, not the monospace of JSON fields.
     const fontOf = (label: string) => page.getByLabel(label, { exact: true }).evaluate(element => getComputedStyle(element).fontFamily);
     if (await fontOf("시나리오 설명") !== await fontOf("시나리오 이름")) throw new Error("Description is not in the UI font");
@@ -625,6 +633,12 @@ process.stdin.on("data", chunk => {
     const pendingInput = () => page.evaluate(scope => (window as unknown as { electronAPI: { apiTesting: ApiTestingBridge } }).electronAPI.apiTesting.getPendingScenarioInput(scope), inputScope);
     const firstInput = await pendingInput();
     if (!firstInput) throw new Error("First input request is missing");
+    await page.evaluate(async scope => {
+      const api = (window as unknown as { electronAPI: { apiTesting: ApiTestingBridge } }).electronAPI.apiTesting;
+      const project = (await api.listProjects()).find(item => item.id === scope.projectId)!;
+      await api.cancel({ ...scope, serverId: project.servers[0].id }, crypto.randomUUID());
+    }, inputScope);
+    expect((await pendingInput())?.requestId).toBe(firstInput.requestId);
     const loginCallsBefore = loginInputs.length;
     await inputDialog.getByRole("textbox").fill("abandoned-input");
     await inputDialog.getByRole("button", { name: "실행 중단", exact: true }).click();

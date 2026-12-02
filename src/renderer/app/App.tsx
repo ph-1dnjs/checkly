@@ -1,6 +1,6 @@
 import type { CSSProperties, ReactElement } from "react";
 import { Button } from "../shared/ui/Button";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import type { ApiRunAction } from "../shared/model/run-action";
 import { DashboardPage } from "../pages/dashboard/DashboardPage";
 import { ScenarioEditorPage } from "../pages/editor/ScenarioEditorPage";
@@ -22,6 +22,7 @@ import { useScenarioState } from "./hooks/useScenarioState";
 import { useRunOrchestration } from "./hooks/useRunOrchestration";
 import { EnvironmentMenu } from "../widgets/EnvironmentMenu";
 import { EndpointPicker } from "../widgets/EndpointPicker";
+import type { ScenarioSelections } from "../pages/api-testing/ui/ScenarioPanel";
 import { ApiTestingPage } from "../pages/api-testing/ApiTestingPage";
 import { AiTcPage } from "../pages/ai-tc/AiTcPage";
 import { useAiTc } from "./hooks/useAiTc";
@@ -40,12 +41,21 @@ const Workspace = ({ account }: { account: AuthAccount | null }): ReactElement =
   const [pendingOpenPath, setPendingOpenPath] = useState<string | null>(null);
   const {
     route,
-    setRoute,
+    setRoute: navigate,
     lastWorkspaceRoute,
     lastRunRoute,
     toast,
     showToast,
   } = useNavigation();
+  const [apiDirty, setApiDirty] = useState(false);
+  const selections = useMemo<ScenarioSelections>(() => new Map(), [account?.session.userId, account?.session.projectId]);
+  const setRoute = useCallback((next: typeof route) => {
+    if (route === "api-testing" && next !== route && apiDirty) {
+      showToast("저장하지 않은 시나리오 변경사항이 있습니다. 저장하거나 작성 화면을 닫은 뒤 이동하세요.");
+      return;
+    }
+    navigate(next);
+  }, [route, apiDirty, navigate, showToast]);
   useEffect(() => { if (route !== "form-automation") clearTeamRecording(); }, [route, clearTeamRecording]);
   const environment = useScenarioEnvironment(account?.session.projectId, showToast);
   useEffect(() => {
@@ -227,7 +237,7 @@ const Workspace = ({ account }: { account: AuthAccount | null }): ReactElement =
     >
       <section className="content">
         {route === "ai-tc" && <AiTcPage model={aiTc} environment={account ? environment : null} />}
-        {route === "api-testing" && <ApiTestingPage onRunAction={setApiRunAction} onOpenSettings={() => setRoute("settings")} />}
+        {route === "api-testing" && <ApiTestingPage selections={selections} onDirtyChange={setApiDirty} onRunAction={setApiRunAction} onOpenSettings={() => setRoute("settings")} />}
         {route === "dashboard" && (
           <DashboardPage
             projectId={account?.session.projectId}

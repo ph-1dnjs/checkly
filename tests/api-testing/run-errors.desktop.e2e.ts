@@ -45,14 +45,21 @@ async function main() {
     app = await electron.launch({ args: [".", `--user-data-dir=${dir}`], env });
     const page = await app.firstWindow();
     page.setDefaultTimeout(15_000);
-    await page.evaluate(async ({ url, source }) => {
+    const producer = (name: string, code: number) => `name: ${name}\nserver: API\nsteps:\n  - api: GET /items\n    extract: [{ pointer: /items, target: globals.values }]\n    expect: [{ source: status, operator: equals, value: ${code} }]`;
+    await page.evaluate(async ({ url, source, failedSource, recoveredSource }) => {
       const api = (window as unknown as { electronAPI: { apiTesting: ApiTestingBridge } }).electronAPI.apiTesting;
       const scope = { projectId: crypto.randomUUID(), environmentId: crypto.randomUUID(), serverId: crypto.randomUUID() };
       await api.saveProject({ id: scope.projectId, name: "오류 표시", servers: [{ id: scope.serverId, name: "API" }],
         environments: [{ id: scope.environmentId, name: "dev", baseUrls: { [scope.serverId]: url } }] });
       await api.importSpec(scope, { kind: "url", url: url + "/openapi.json" });
       await api.saveScenario(scope, source, {});
-    }, { url, source });
+      const failed = await api.saveScenario(scope, failedSource, {});
+      const recovered = await api.saveScenario(scope, recoveredSource, {});
+      const consumer = await api.saveScenario(scope, "name: 소비자\nserver: API\nsteps:\n  - api: POST /object\n    body: { values: '{{globals.values}}' }", {});
+      const slow = await api.saveScenario(scope, "name: 응답 대기\nserver: API\nsteps:\n  - api: GET /headers", {});
+      await api.saveSuite(scope.projectId, { id: crypto.randomUUID(), name: "전역변수 복구", scenarioIds: [failed.id, recovered.id, consumer.id], onFailure: "continue" });
+      await api.saveSuite(scope.projectId, { id: crypto.randomUUID(), name: "화면 이탈", scenarioIds: [slow.id, recovered.id], onFailure: "continue" });
+    }, { url, source, failedSource: producer("첫 생산자", 404), recoveredSource: producer("재생산", 200) });
     await page.getByRole("button", { name: "API 테스트", exact: true }).click();
     await page.getByRole("tab", { name: "시나리오", exact: true }).click();
     await page.getByRole("button", { name: "오류 문구 확인", exact: true }).click();
@@ -67,6 +74,20 @@ async function main() {
     await expect(steps.nth(2).getByText("응답 헤더 대기 중 요청 제한 시간(30.00초)을 초과했습니다.", { exact: true })).toBeVisible();
     await expect(steps.nth(3).getByText("응답 본문 대기 중 요청 제한 시간(30.00초)을 초과했습니다.", { exact: true })).toBeVisible();
     expect(calls).toEqual(["/items", "/headers", "/body"]);
+    calls.length = 0;
+    await page.getByRole("button", { name: "화면 이탈", exact: true }).click();
+    await page.getByRole("button", { name: "실행", exact: true }).click();
+    await expect.poll(() => calls.slice()).toEqual(["/headers"]);
+    await page.getByRole("button", { name: "설정", exact: true }).click();
+    await page.getByRole("button", { name: "API 테스트", exact: true }).click();
+    await expect(page.getByRole("heading", { name: "화면 이탈", exact: true })).toBeVisible();
+    await page.getByRole("button", { name: "전역변수 복구", exact: true }).click();
+    await page.getByRole("button", { name: "실행", exact: true }).click();
+    const rows = page.getByRole("region", { name: "스위트 실행 결과" }).locator(".api-suite-view-list > li");
+    await expect(rows.nth(0)).toContainText("실패");
+    await expect(rows.nth(1)).toContainText("통과");
+    await expect(rows.nth(2)).toContainText("통과");
+    expect(calls).toEqual(["/headers", "/items", "/items", "/object"]);
   } finally {
     await app?.close();
     server.closeAllConnections();

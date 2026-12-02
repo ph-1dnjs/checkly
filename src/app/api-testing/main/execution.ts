@@ -40,18 +40,21 @@ function jsonType(value: unknown): string {
   return typeof value;
 }
 
-function schemaType(value: unknown): string | undefined {
+function schemaTypes(value: unknown): string[] {
   const node = value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
-  if (typeof node.type === "string") return node.type;
-  if (node.properties && typeof node.properties === "object" && !Array.isArray(node.properties)) return "object";
-  const alternatives = [...(Array.isArray(node.oneOf) ? node.oneOf : []), ...(Array.isArray(node.anyOf) ? node.anyOf : [])]
-    .map(schemaType).filter((type): type is string => Boolean(type));
-  return alternatives.length > 0 && new Set(alternatives).size === 1 ? alternatives[0] : undefined;
+  let types: string[];
+  if (typeof node.type === "string") types = [node.type];
+  else if (Array.isArray(node.type)) types = node.type.filter((type): type is string => typeof type === "string");
+  else if (Array.isArray(node.oneOf) || Array.isArray(node.anyOf)) {
+    const alternatives = [...(Array.isArray(node.oneOf) ? node.oneOf : []), ...(Array.isArray(node.anyOf) ? node.anyOf : [])].map(schemaTypes);
+    types = alternatives.every(option => option.length) ? alternatives.flat() : [];
+  } else types = node.properties && typeof node.properties === "object" ? ["object"] : [];
+  if (types.length && node.nullable === true) types.push("null");
+  return [...new Set(types)];
 }
 
-function matchesSchemaType(value: unknown, expected: string, schema: unknown): boolean {
-  if (value === null && schema && typeof schema === "object" && !Array.isArray(schema) && (schema as Record<string, unknown>).nullable === true) return true;
-  return expected === "integer" ? typeof value === "number" && Number.isInteger(value) : jsonType(value) === expected;
+function matchesSchemaType(value: unknown, types: string[]): boolean {
+  return types.some(type => type === "integer" ? Number.isInteger(value) : jsonType(value) === type);
 }
 
 function requestBindingHint(scenario: Scenario, field: string, value: unknown): string {
@@ -69,10 +72,10 @@ function requestBindingHint(scenario: Scenario, field: string, value: unknown): 
 function validateRequestBody(scenario: Scenario, index: number, body: Json | undefined, bodySchema: Json | undefined): void {
   if (body === undefined || bodySchema === undefined) return;
   const schema = bodySchema && typeof bodySchema === "object" && !Array.isArray(bodySchema) ? bodySchema as Record<string, unknown> : {};
-  const expectedBodyType = schemaType(schema);
-  if (expectedBodyType && !matchesSchemaType(body, expectedBodyType, schema))
-    throw new RequestValueError(`요청 본문 형식 오류: 명세는 ${expectedBodyType}인데 현재 ${jsonType(body)}입니다.`);
-  if (expectedBodyType !== "object" || !body || typeof body !== "object" || Array.isArray(body)) return;
+  const expectedBodyType = schemaTypes(schema);
+  if (expectedBodyType.length && !matchesSchemaType(body, expectedBodyType))
+    throw new RequestValueError(`요청 본문 형식 오류: 명세는 ${expectedBodyType.join(" | ")}인데 현재 ${jsonType(body)}입니다.`);
+  if (!expectedBodyType.includes("object") || !body || typeof body !== "object" || Array.isArray(body)) return;
   const properties = schema.properties && typeof schema.properties === "object" && !Array.isArray(schema.properties) ? schema.properties as Record<string, unknown> : {};
   const required = Array.isArray(schema.required) ? schema.required.filter((key): key is string => typeof key === "string") : [];
   const requestBody = body as Record<string, Json>;
@@ -83,13 +86,13 @@ function validateRequestBody(scenario: Scenario, index: number, body: Json | und
   }
   for (const [field, rawSchema] of Object.entries(properties)) {
     if (!Object.hasOwn(requestBody, field)) continue;
-    const expected = schemaType(rawSchema);
-    if (!expected) continue;
+    const expected = schemaTypes(rawSchema);
+    if (!expected.length) continue;
     const actual = jsonType(requestBody[field]);
-    const valid = matchesSchemaType(requestBody[field], expected, rawSchema);
+    const valid = matchesSchemaType(requestBody[field], expected);
     if (!valid) {
       const hint = requestBindingHint(scenario, field, scenario.steps[index].request.body && typeof scenario.steps[index].request.body === "object" && !Array.isArray(scenario.steps[index].request.body) ? (scenario.steps[index].request.body as Record<string, unknown>)[field] : undefined);
-      throw new RequestValueError(`요청값 형식 오류: body.${field}는 ${expected}이어야 하지만 현재 ${actual}입니다.${hint}`);
+      throw new RequestValueError(`요청값 형식 오류: body.${field}는 ${expected.join(" | ")}이어야 하지만 현재 ${actual}입니다.${hint}`);
     }
   }
 }

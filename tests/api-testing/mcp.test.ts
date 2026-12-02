@@ -136,8 +136,10 @@ test("MCP groups and suites preserve revisions, order and failure policy", async
     assert.deepEqual((await call("list_groups")).groups, [["회원"], ["회원", "인증"], ["플랫폼"]].sort((a, b) => a.join("/").localeCompare(b.join("/"), "ko")));
     assert.equal((await call("list_suites")).items[0].id, suite.id);
     assert.deepEqual((await call("get_suite", { id: suite.id })).scenarioIds, [first.id, bad.id, last.id]);
+    suite = await workspace.saveSuite(projectId, { id: suite.id, name: suite.name, scenarioIds: suite.scenarioIds, groupPath: suite.groupPath, onFailure: "stop", description: "준비 사항" }, suite.updatedAt);
     const stale = suite.updatedAt;
     suite = await call("save_suite", { id: suite.id, name: suite.name, scenarioIds: suite.scenarioIds, onFailure: "stop", expectedUpdatedAt: suite.updatedAt });
+    assert.equal(suite.description, "준비 사항");
     assert.deepEqual(suite.groupPath, ["회원", "인증"]);
     assert.equal((await client.callTool({ name: "save_suite", arguments: { id: suite.id, name: suite.name, scenarioIds: suite.scenarioIds, onFailure: "continue", expectedUpdatedAt: stale } })).isError, true);
     const execute = async () => {
@@ -159,6 +161,11 @@ test("MCP groups and suites preserve revisions, order and failure policy", async
     assert.deepEqual(result.result.scenarios.map((row: { status: string }) => row.status), ["failed", "blocked", "passed"]);
     assert.deepEqual(requests, ["/bad", "/last"]);
     assert.ok(!JSON.stringify(result).includes("old-token"));
+    const cancelChild = () => workspace.cancel(scope);
+    api.once("request", cancelChild);
+    result = await execute();
+    assert.equal(result.state, "cancelled");
+    assert.deepEqual(result.result.scenarios.map((row: { status: string }) => row.status), ["cancelled", "skipped", "skipped"]);
     await call("save_scenario", { source: saved.source, expectedUpdatedAt: saved.updatedAt, groupPath: [] });
     assert.equal((await call("get_scenario", { id: first.id })).groupPath, undefined);
     assert.equal((await client.callTool({ name: "run_suite", arguments: { id: suite.id, projectId, environmentId: randomUUID() } })).isError, true);

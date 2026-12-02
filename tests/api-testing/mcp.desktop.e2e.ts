@@ -13,8 +13,11 @@ async function main() {
   const env = { ...process.env, CHECKLY_MCP_CONNECTION_FILE: path.join(directory, "discovery", "connection.json"), CHECKLY_SUPABASE_URL: "", CHECKLY_SUPABASE_ANON_KEY: "", CHECKLY_MCP_CONFIRM_TIMEOUT_MS: "2000" };
   delete env.ELECTRON_RUN_AS_NODE;
   // Serves both the OpenAPI document and the API the MCP run calls.
+  let holdPing = false;
+  let releasePing: (() => void) | undefined;
   const api = createServer((req, res) => {
     res.setHeader("Content-Type", "application/json");
+    if (req.url === "/ping" && holdPing) { releasePing = () => res.end('{"ok":true}'); return; }
     res.end(req.url === "/openapi.json" ? JSON.stringify({ openapi: "3.0.3", info: { title: "MCP", version: "1" }, paths: { "/ping": { get: { summary: "핑", responses: { "200": { description: "성공" } } } } } }) : '{"ok":true}');
   });
   await new Promise<void>(resolve => api.listen(0, "127.0.0.1", resolve));
@@ -137,7 +140,14 @@ async function main() {
     const suiteResult = await client.callTool({ name: "save_suite", arguments: { name: "MCP 묶음", scenarioIds: [ping.id], onFailure: "stop", groupPath: ["데스크톱", "MCP"] } });
     expect(suiteResult.isError).toBeUndefined();
     const suite = JSON.parse((suiteResult.content as { text: string }[])[0].text);
+    await page.getByRole("tab", { name: "시나리오", exact: true }).click();
+    holdPing = true;
     const suiteRun = JSON.parse(((await client.callTool({ name: "run_suite", arguments: { id: suite.id, projectId, environmentId } })).content as { text: string }[])[0].text);
+    await expect.poll(() => !!releasePing).toBe(true);
+    await page.getByRole("button", { name: "설정", exact: true }).click();
+    holdPing = false;
+    releasePing!();
+    await page.getByRole("button", { name: "API 테스트", exact: true }).click();
     await expect.poll(async () => JSON.parse(((await client.callTool({ name: "get_run", arguments: { runId: suiteRun.runId } })).content as { text: string }[])[0].text).state).toBe("passed");
     const mcpRun = JSON.parse(((await client.callTool({ name: "run_scenario", arguments: { id: ping.id, projectId, environmentId } })).content as { text: string }[])[0].text);
     await expect.poll(async () => JSON.parse(((await client.callTool({ name: "get_run", arguments: { runId: mcpRun.runId } })).content as { text: string }[])[0].text).state).toBe("passed");

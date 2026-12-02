@@ -368,16 +368,16 @@ test("object schemas reject wrong top-level types before dispatch and respect nu
   await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
   try {
     const scenario = scenarioSchema.parse({ version: 1, id: "object", name: "객체", onFailure: "continue",
-      steps: [[], "text", null, {}, null].map((body, i) => ({
-        id: String(i), server: "api", api: { operationId: i === 4 ? "nullable" : "object" }, request: { body },
+      steps: [[], "text", null, {}, null, null, { id: null }, { id: 2 }, 42, { id: "bad" }].map((body, i) => ({
+        id: String(i), server: "api", api: { operationId: i > 4 ? "union" : i === 4 ? "nullable" : "object" }, request: { body },
       })),
     });
     const result = await new ApiRunner().run(scenario, {
       projectId: "p", environment: "dev", servers: { api: { baseUrl: `http://127.0.0.1:${(server.address() as { port: number }).port}` } },
-      resolveOperation: (_server, api) => ({ method: "POST", path: "/", bodySchema: { type: "object", nullable: "operationId" in api && api.operationId === "nullable" } }),
+      resolveOperation: (_server, api) => ({ method: "POST", path: "/", bodySchema: "operationId" in api && api.operationId === "union" ? { type: ["object", "null"], properties: { id: { type: ["integer", "null"] } } } : { type: "object", nullable: "operationId" in api && api.operationId === "nullable" } }),
     });
-    assert.deepEqual(received, [{}, null]);
-    assert.deepEqual(result.steps.map(step => step.status), ["failed", "failed", "failed", "passed", "passed"]);
+    assert.deepEqual(received, [{}, null, null, { id: null }, { id: 2 }]);
+    assert.deepEqual(result.steps.map(step => step.status), ["failed", "failed", "failed", "passed", "passed", "passed", "passed", "passed", "failed", "failed"]);
     for (const [index, type] of ["array", "string", "null"].entries()) {
       assert.equal(result.steps[index].failure?.kind, "request");
       assert.match(result.steps[index].error!, new RegExp(`object.*${type}`));
