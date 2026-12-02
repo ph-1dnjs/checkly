@@ -2,7 +2,8 @@ import { buildMultipart } from "./multipart";
 import { selectArray, SelectionError } from "./selection";
 import { isDeepStrictEqual } from "node:util";
 import { isProvidedScenarioInput, matchesScenarioInputType, resolveDateTimeInput, scenarioInputType, scenarioSchema, scenarioStepInputs, scenarioStepLabel, type Scenario, type Json, type ScenarioInputRequest, type ValueBinding } from "../shared/scenario";
-import type { ApiRequestTrace } from "../shared/workspace";
+import { safeFailureReason } from "../shared/suite-report";
+import type { ApiCheckResult, ApiResponse, ApiRequestTrace } from "../shared/workspace";
 import { appendQueryParameter } from "../shared/query";
 import { atPointer, GlobalStore, MissingValue, resolve, type Context, type Variables } from "./variables";
 import { CookieJar } from "./cookies";
@@ -10,8 +11,8 @@ import { CookieJar } from "./cookies";
 type Status = "passed" | "failed" | "blocked" | "skipped" | "cancelled";
 type InputResult = { name: string; provided: boolean };
 /** One response check: `expect` is its index in step.expect; absent = the automatic 2xx check. `actual` only for failures, shortened. */
-export type CheckResult = { expect?: number; passed: boolean; actual?: string };
-export type StepResult = { id: string; name: string; status: Status; durationMs: number; httpStatus?: number; error?: string; checks?: CheckResult[]; failure?: { kind: "http" | "assertion" | "extraction" | "request" | "input" | "other"; source?: "status" | "header" | "body"; operator?: "exists" | "equals" | "contains" | "includes" }; input?: InputResult; inputs?: InputResult[] };
+export type CheckResult = ApiCheckResult;
+export type StepResult = { id: string; name: string; status: Status; durationMs: number; httpStatus?: number; error?: string; checks?: CheckResult[]; failure?: ApiResponse["failure"]; input?: InputResult; inputs?: InputResult[] };
 export type RunResult = { status: Status; steps: StepResult[] };
 export type RunOptions = {
   projectId: string; environment: string; servers: Record<string, { baseUrl: string }>;
@@ -69,7 +70,7 @@ function validateRequestBody(scenario: Scenario, index: number, body: Json | und
   if (body === undefined || bodySchema === undefined) return;
   const schema = bodySchema && typeof bodySchema === "object" && !Array.isArray(bodySchema) ? bodySchema as Record<string, unknown> : {};
   const expectedBodyType = schemaType(schema);
-  if (expectedBodyType && expectedBodyType !== "object" && !matchesSchemaType(body, expectedBodyType, schema))
+  if (expectedBodyType && !matchesSchemaType(body, expectedBodyType, schema))
     throw new RequestValueError(`요청 본문 형식 오류: 명세는 ${expectedBodyType}인데 현재 ${jsonType(body)}입니다.`);
   if (expectedBodyType !== "object" || !body || typeof body !== "object" || Array.isArray(body)) return;
   const properties = schema.properties && typeof schema.properties === "object" && !Array.isArray(schema.properties) ? schema.properties as Record<string, unknown> : {};
@@ -194,6 +195,8 @@ export class ApiRunner {
         const started = Date.now();
         // Time spent waiting for someone to type an input is not the API's time.
         let waitedMs = 0;
+        const timeoutMs = options.timeoutMs ?? 30_000;
+        let timeoutSignal: AbortSignal | undefined;
         let httpStatus: number | undefined;
         let checks: CheckResult[] | undefined;
         const inputResults: InputResult[] = [];
@@ -261,7 +264,8 @@ export class ApiRunner {
           options.onRequest?.(requestTrace, step.id);
           if ((req.body !== undefined || multipart) && /^(GET|HEAD)$/i.test(api.method)) throw new RequestValueError(`${api.method.toUpperCase()} 요청에는 본문을 보낼 수 없습니다. 단계의 요청 본문을 제거하세요.`);
           validateRequestBody(scenario, index, req.body, "bodySchema" in api ? api.bodySchema : undefined);
-          const signal = AbortSignal.any([AbortSignal.timeout(options.timeoutMs ?? 30_000), ...(options.signal ? [options.signal] : [])]);
+          timeoutSignal = AbortSignal.timeout(timeoutMs);
+          const signal = AbortSignal.any([timeoutSignal, ...(options.signal ? [options.signal] : [])]);
           const response = await fetch(url, { method: api.method, headers, body: multipart?.body ?? (req.body === undefined ? undefined : JSON.stringify(req.body)), signal, redirect: "manual" });
           httpStatus = response.status;
           cookieJar.store(url, response.headers);
@@ -284,7 +288,12 @@ export class ApiRunner {
             let actual = read(check.source, check.pointer, check.header);
             if (check.select) {
               try { actual = selectArray(actual, check.select); }
-              catch (error) { if (error instanceof SelectionError) throw new SafeCheckFailure({ kind: "assertion", source: check.source, operator: check.operator }, error.message); throw error; }
+              catch (error) {
+                if (!(error instanceof SelectionError)) throw error;
+                checks.push({ expect: index, passed: false, reason: error.message });
+                firstFailure ??= { kind: "assertion", source: check.source, operator: check.operator };
+                continue;
+              }
             }
             const expected = check.value === undefined ? undefined : resolve(check.value, context);
             const passed = check.operator === "exists" ? actual !== undefined : check.operator === "equals" ? isDeepStrictEqual(actual, expected) : typeof actual === "string" && typeof expected === "string" ? actual.includes(expected) : Array.isArray(actual) && actual.some(v => isDeepStrictEqual(v, expected));
@@ -311,8 +320,34 @@ export class ApiRunner {
           results.push({ id: step.id, name: scenarioStepLabel(step), status: "passed", httpStatus, durationMs: Date.now() - started - waitedMs, ...(checks ? { checks } : {}), ...(inputResults.length === 1 ? { input: inputResults[0] } : inputResults.length > 1 ? { inputs: inputResults } : {}) });
         } catch (error) {
           const status = options.signal?.aborted ? "cancelled" : error instanceof MissingValue ? "blocked" : "failed";
-          // Never surface network/library errors that could contain credentials or URLs.
-          results.push({ id: step.id, name: scenarioStepLabel(step), status, httpStatus, durationMs: Date.now() - started - waitedMs, ...(checks ? { checks } : {}), ...(inputResults.length === 1 ? { input: inputResults[0] } : inputResults.length > 1 ? { inputs: inputResults } : {}), failure: error instanceof SafeCheckFailure ? error.failure : { kind: status === "blocked" ? "input" : error instanceof RequestValueError ? "request" : "other" }, error: status === "blocked" ? "필수 변수 또는 API 설정이 없습니다" : status === "cancelled" ? "실행 취소" : error instanceof RequestValueError || (error instanceof SafeCheckFailure && error.failure.kind === "extraction") ? error.message : error instanceof SafeCheckFailure ? (error.failure.kind === "http" ? `HTTP ${httpStatus} 응답 (2xx 아님)${authHint(httpStatus, step.auth === "none" ? undefined : step.auth ?? scenario.auth)}` : "응답 검증 실패") : httpStatus === undefined ? "요청을 보내지 못했습니다. 서버 주소·연결 상태나 단계 설정을 확인하세요." : "응답을 처리하지 못했습니다" });
+          let failure: NonNullable<StepResult["failure"]> = { kind: "other" };
+          let message: string;
+          if (status === "cancelled") {
+            message = "실행 취소";
+          } else if (status === "blocked") {
+            failure = { kind: "input" };
+            message = "필수 변수 또는 API 설정이 없습니다";
+          } else if (timeoutSignal?.aborted) {
+            failure = { kind: "timeout", timeoutMs };
+            message = safeFailureReason(status, httpStatus, failure);
+          } else if (error instanceof RequestValueError) {
+            failure = { kind: "request" };
+            message = error.message;
+          } else if (error instanceof SafeCheckFailure) {
+            failure = error.failure;
+            message = failure.kind === "http"
+              ? `HTTP ${httpStatus} 응답 (2xx 아님)${authHint(httpStatus, step.auth === "none" ? undefined : step.auth ?? scenario.auth)}`
+              : error.message;
+          } else {
+            // Network/library errors may contain credentials or URLs.
+            message = httpStatus === undefined ? "요청을 보내지 못했습니다. 서버 주소·연결 상태나 단계 설정을 확인하세요." : "응답을 처리하지 못했습니다";
+          }
+          results.push({
+            id: step.id, name: scenarioStepLabel(step), status, httpStatus, durationMs: Date.now() - started - waitedMs,
+            ...(checks ? { checks } : {}),
+            ...(inputResults.length === 1 ? { input: inputResults[0] } : inputResults.length > 1 ? { inputs: inputResults } : {}),
+            failure, error: message,
+          });
           stopped = scenario.onFailure === "stop" || status === "cancelled";
         }
       }

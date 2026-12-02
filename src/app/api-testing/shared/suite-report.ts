@@ -45,6 +45,7 @@ export const reportFilename = (startedAt: string) => `checkly-api-report-${new D
 export function safeFailureReason(status: string, httpStatus?: number, failure?: ApiScenarioResult["steps"][number]["failure"]): string {
   if (status === "blocked") return "필수 입력·전역변수 또는 API 설정을 확인하세요.";
   if (status === "cancelled") return "사용자가 실행을 취소했습니다.";
+  if (failure?.kind === "timeout") return `응답 ${httpStatus === undefined ? "헤더" : "본문"} 대기 중 요청 제한 시간(${formatDuration(failure.timeoutMs)})을 초과했습니다.`;
   if (failure?.kind === "assertion") return `${failure.source === "status" ? "HTTP 상태" : failure.source === "header" ? "응답 헤더" : "응답 본문"} ${failure.operator === "equals" ? "일치" : failure.operator === "exists" ? "존재" : failure.operator === "contains" ? "포함" : "포함"} 검증 실패`;
   if (failure?.kind === "extraction") return `${failure.source === "header" ? "응답 헤더" : "응답 본문"}에서 저장할 값을 찾지 못했습니다.`;
   if (failure?.kind === "request") return "요청값 형식이 API 명세와 다릅니다.";
