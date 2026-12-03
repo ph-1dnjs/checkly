@@ -6,7 +6,7 @@ import { Icon } from "../../shared/ui/Icon";
 import { PageHeader } from "../../shared/ui/PageLayout";
 import { GlobalVariableMenu } from "../../features/api-testing/configure-globals";
 import { ApiTestingProviders } from "./ui/ApiTestingProviders";
-import { ScenarioPanel } from "./ui/ScenarioPanel";
+import { ScenarioPanel, type ScenarioSelections } from "./ui/ScenarioPanel";
 import { ScenarioEditorPanel } from "./ui/ScenarioEditorPanel";
 import { EnvironmentMenu } from "../../widgets/EnvironmentMenu";
 import { AiAuthorPanel, showAiChat } from "../../features/api-testing/author-scenarios";
@@ -22,7 +22,7 @@ const emptyApiCatalogs: Record<string, ApiCatalog | null> = {};
  * API testing works on the signed-in team project (one project, several backend servers). Its servers,
  * environments and addresses are edited in 전체 설정 → 엔드포인트 × 환경; scenarios and suites are in the team DB.
  */
-export function ApiTestingPage({ onRunAction, onOpenSettings, bridge = window.electronAPI?.apiTesting }: { onRunAction: OnRunAction; onOpenSettings?: () => void; bridge?: ApiTestingBridge }) {
+export function ApiTestingPage({ selections, onDirtyChange, onRunAction, onOpenSettings, bridge = window.electronAPI?.apiTesting }: { selections?: ScenarioSelections; onDirtyChange?: (dirty: boolean) => void; onRunAction: OnRunAction; onOpenSettings?: () => void; bridge?: ApiTestingBridge }) {
   const [projects, setProjects] = useState<ApiProject[]>([]);
   // null until read: "team" signed in, "signed-out" needs a sign-in, "file" only without Supabase (tests, development).
   const [storage, setStorage] = useState<ApiStorageInfo | null>(null);
@@ -81,6 +81,10 @@ export function ApiTestingPage({ onRunAction, onOpenSettings, bridge = window.el
   const [busy, setBusy] = useState(false);
   const [scenarioComposerOpen, setScenarioComposerOpen] = useState(false);
   const [scenarioDirty, setScenarioDirty] = useState(false);
+  useEffect(() => {
+    onDirtyChange?.(scenarioDirty);
+    return () => onDirtyChange?.(false);
+  }, [scenarioDirty, onDirtyChange]);
   const scenarioDirtyRef = useRef(false);
   const allowNextUnloadRef = useRef(false);
   const [refreshConfirmOpen, setRefreshConfirmOpen] = useState(false);
@@ -329,7 +333,7 @@ export function ApiTestingPage({ onRunAction, onOpenSettings, bridge = window.el
         {/* Only this area scrolls; the header row above stays in place. */}
         <div className="api-page-body">
         {tab === "ai" && <AiAuthorPanel key={`${projectId}:${environmentId}`} project={project} scope={{ projectId, environmentId }} specRevision={specRevision} bridge={bridge} onBusy={setBusy} mcp={{ status: mcpStatus, onStatus: setMcpStatus }} onOpenSpecs={() => changeTab("api")} onSaved={first => { setBusy(false); setOpenSaved(first ?? null); setTab("scenarios"); }} />}
-        {tab === "scenarios" && <ScenarioPanel key={`${projectId}:${environmentId}`} refreshRequest={scenarioRefreshRequest} onRefreshComplete={() => setRefreshingScenarios(false)} specRevision={specRevision} catalogsByServer={serverCatalogs} project={project} scope={scope} bridge={bridge} onBusy={setBusy} onRunAction={onRunAction} runSaved={runSaved} onRunSavedConsumed={() => setRunSaved(null)} openSaved={openSaved} onOpenSavedConsumed={() => setOpenSaved(null)} onOpenAi={() => changeTab("ai")} onAiAskSent={target => { showAiChat(projectId, target); changeTab("ai"); }} onCreateScenario={() => openScenarioEditor()} onEditScenario={item => openScenarioEditor(item.id)} />}
+        {tab === "scenarios" && <ScenarioPanel selections={selections} key={`${projectId}:${environmentId}`} refreshRequest={scenarioRefreshRequest} onRefreshComplete={() => setRefreshingScenarios(false)} specRevision={specRevision} catalogsByServer={serverCatalogs} project={project} scope={scope} bridge={bridge} onBusy={setBusy} onRunAction={onRunAction} runSaved={runSaved} onRunSavedConsumed={() => setRunSaved(null)} openSaved={openSaved} onOpenSavedConsumed={() => setOpenSaved(null)} onOpenAi={() => changeTab("ai")} onAiAskSent={target => { showAiChat(projectId, target); changeTab("ai"); }} onCreateScenario={() => openScenarioEditor()} onEditScenario={item => openScenarioEditor(item.id)} />}
         {tab === "scenario-editor" && <ScenarioEditorPanel key={`${projectId}:${serverId}`} project={project} scope={scope} bridge={bridge} onBusy={setBusy} onRunAction={onRunAction} onBackToScenarios={backToScenarios} onOpenSpecs={openSpecs} onExecuteSaved={executeSaved} startCreateRequest={scenarioCreateRequest} editScenarioId={scenarioEditorScenarioId} onCreateConsumed={() => setScenarioCreateRequest(0)} onComposerOpenChange={setScenarioComposerOpen} onUnsavedChange={setScenarioDirty} onCreateScenario={() => openScenarioEditor()} onEditScenario={item => openScenarioEditor(item.id)} composeContext={<div className="api-compose-context">{workbar?.context}</div>} composeToolbarSlot={composeToolbarSlot} />}
         {tab === "api" && <>
         {environment && server && !environment.baseUrls[serverId] && <p className="api-warning" role="status">{environment.name} 환경에 {server.name} 서버 주소가 설정되지 않았습니다(미설정). 명세는 볼 수 있지만, API를 호출하려면 전체 설정의 엔드포인트 × 환경에서 주소를 입력하세요.</p>}

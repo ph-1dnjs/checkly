@@ -86,8 +86,13 @@ export function SuitePanel({ project, scope, bridge, scenarios, suites, selected
   }
   const existingGroupPaths = [...groupPathMap.values()];
   const cancelRequested = useRef(false);
+  const activeRunId = useRef<string | null>(null);
+  const cancel = () => {
+    cancelRequested.current = true;
+    if (activeRunId.current) return bridge.cancel(scope, activeRunId.current);
+  };
   const live = useRef(true);
-  useEffect(() => { live.current = true; return () => { live.current = false; }; }, []);
+  useEffect(() => { live.current = true; return () => { live.current = false; void cancel(); }; }, []);
   useEffect(() => {
     onEditingChange?.(editing);
     return () => onEditingChange?.(false);
@@ -150,7 +155,6 @@ export function SuitePanel({ project, scope, bridge, scenarios, suites, selected
     // After a delete, show another suite (or the scenario view), not an empty new-suite form.
     await bridge.deleteSuite(project.id, selected.id, selected.updatedAt); const remaining = await bridge.listSuites(project.id); onSuitesChange(remaining); onSelectedIdChange(remaining[0]?.id ?? null);
   };
-  const cancel = async () => { cancelRequested.current = true; await bridge.cancel(scope); };
   const run = async () => {
     if (!selected) return;
     setEditing(false);
@@ -183,7 +187,11 @@ export function SuitePanel({ project, scope, bridge, scenarios, suites, selected
           if (preview.issues.length || preview.executionIssues?.length) throw new SuitePreflightError([...preview.issues, ...(preview.executionIssues ?? [])]);
           if (cancelRequested.current) throw new Error("실행 취소");
           const catalogs = Object.fromEntries(await Promise.all([...new Set(preview.scenario.steps.map(step => step.server))].map(async serverId => [serverId, await bridge.getCatalog({ projectId: scope.projectId, environmentId: scope.environmentId, serverId })] as const)));
-          const result = await bridge.runScenario({ projectId: scope.projectId, environmentId: scope.environmentId }, item.source, item.bindings, {});
+          if (cancelRequested.current) throw new Error("실행 취소");
+          const runId = crypto.randomUUID();
+          activeRunId.current = runId;
+          const result = await bridge.runScenario({ projectId: scope.projectId, environmentId: scope.environmentId }, item.source, item.bindings, {}, runId);
+          if (result.status === "cancelled") cancelRequested.current = true;
           if (result.historyWarning && live.current) setError(result.historyWarning);
           const references = preview.scenario.steps.map(step => {
             const operation = catalogs[step.server]?.operations.find(candidate => "operationId" in step.api ? candidate.operationId === step.api.operationId : candidate.method === step.api.method && candidate.path === step.api.path);
@@ -194,7 +202,10 @@ export function SuitePanel({ project, scope, bridge, scenarios, suites, selected
           // Like a run from the scenario itself: opening it afterwards shows this result with requests and responses.
           writeLastRun(scope.projectId, scope.environmentId, id, { result, preview, bindings: item.bindings, completedAt: new Date().toISOString() });
           rows.push(reportScenario(id, item.name, result, references, result.steps.reduce((total, step) => total + step.durationMs, 0), preview.scenario));
-          if (result.status !== "passed") producedGlobals.forEach(name => invalidatedGlobals.add(name));
+          for (const name of producedGlobals) {
+            if (result.status === "passed") invalidatedGlobals.delete(name);
+            else invalidatedGlobals.add(name);
+          }
         } catch (err) {
           let historyError = false;
           if (!cancelRequested.current && (err instanceof SuitePreflightError || err instanceof SuiteDependencyError)) {
@@ -205,7 +216,7 @@ export function SuitePanel({ project, scope, bridge, scenarios, suites, selected
           if (live.current) { if (err instanceof SuitePreflightError) setBlocked(current => ({ ...current, [index]: err.issues })); else setError(`${item.name}: ${message(err)}${historyError ? " 대시보드 기록도 저장하지 못했습니다." : ""}`); if (err instanceof SuitePreflightError && historyError) setError("대시보드 기록을 저장하지 못했습니다."); }
           rows.push({ id, name: item.name, status: cancelRequested.current ? "cancelled" : "blocked", durationMs: Math.round(performance.now() - began), steps: [], reason: err instanceof SuiteDependencyError ? "앞 시나리오의 전역변수 생성 실패로 실행하지 않았습니다." : err instanceof SuitePreflightError ? preflightReason(err.issues) : "실행 전 설정 또는 입력을 확인하세요." });
           producedGlobals.forEach(name => invalidatedGlobals.add(name));
-        }
+        } finally { activeRunId.current = null; }
         const status = rows.some(row => row.status === "cancelled") ? "cancelled" : rows.some(row => row.status === "failed") ? "failed" : rows.some(row => row.status === "blocked") ? "blocked" : "passed";
         if (live.current) setReport({ suiteName: selected.name, projectName: project.name, environmentName: project.environments.find(env => env.id === scope.environmentId)?.name ?? "", startedAt, completedAt: new Date().toISOString(), status, scenarios: [...rows] });
       }
@@ -213,8 +224,7 @@ export function SuitePanel({ project, scope, bridge, scenarios, suites, selected
       if (live.current) setReport({ suiteName: selected.name, projectName: project.name, environmentName: project.environments.find(env => env.id === scope.environmentId)?.name ?? "", startedAt, completedAt: new Date().toISOString(), status, scenarios: rows });
     } catch (err) { if (live.current) setError(message(err)); }
     finally {
-      if (live.current) { setRunning(false); setProgress(""); setPending(null); }
-      onBusy(false);
+      if (live.current) { setRunning(false); setProgress(""); setPending(null); onBusy(false); }
     }
   };
   const download = async () => {

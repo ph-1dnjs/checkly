@@ -33,6 +33,7 @@ function RunChecks({ runStep, step, scenario }: { runStep: RunStep; step?: Scena
       return <li key={index} className={check.passed ? "is-passed" : "is-failed"}>
         <span aria-hidden="true">{check.passed ? "✓" : "✗"}</span>
         {expectation && expectation.source !== "status" ? <code>{target}</code> : <span>{target}</span>}<span className="api-run-check-rule">{rule}</span>
+        {check.reason && <span className="api-run-check-actual">{check.reason}</span>}
         {!check.passed && check.actual !== undefined && <span className="api-run-check-actual">실제 <code>{check.actual}</code></span>}
       </li>;
     })}</ul>

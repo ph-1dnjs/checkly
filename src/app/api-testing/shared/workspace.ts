@@ -71,8 +71,8 @@ export type ApiOperation = {
 export type ApiCatalog = { title: string; version: string; importedAt: string; spec?: Json; operations: ApiOperation[]; tags?: Array<{ name: string; description: string }>; titleChanges?: Record<string, { from: string[]; to: string }> };
 export type ApiRequestTrace = { method: string; url: string; headers: Record<string, string>; body?: Json };
 /** One response check of a step: `expect` indexes step.expect, absent = automatic 2xx; `actual` only on failure. */
-export type ApiCheckResult = { expect?: number; passed: boolean; actual?: string };
-export type ApiResponse = { status: string; httpStatus?: number; durationMs: number; checks?: ApiCheckResult[]; request?: ApiRequestTrace; headers?: Record<string, string>; body?: Json; error?: string; failure?: { kind: "http" | "assertion" | "extraction" | "request" | "input" | "other"; source?: "status" | "header" | "body"; operator?: "exists" | "equals" | "contains" | "includes" }; input?: { name: string; provided: boolean }; inputs?: Array<{ name: string; provided: boolean }> };
+export type ApiCheckResult = { expect?: number; passed: boolean; actual?: string; reason?: string };
+export type ApiResponse = { status: string; httpStatus?: number; durationMs: number; checks?: ApiCheckResult[]; request?: ApiRequestTrace; headers?: Record<string, string>; body?: Json; error?: string; failure?: { kind: "timeout"; timeoutMs: number } | { kind: "http" | "assertion" | "extraction" | "request" | "input" | "other"; source?: "status" | "header" | "body"; operator?: "exists" | "equals" | "contains" | "includes" }; input?: { name: string; provided: boolean }; inputs?: Array<{ name: string; provided: boolean }> };
 export type ApiScope = { projectId: string; serverId: string; environmentId: string };
 export type ApiProjectScope = Pick<ApiScope, "projectId">;
 export type ApiEnvironmentScope = Pick<ApiScope, "projectId" | "environmentId">;
@@ -233,7 +233,7 @@ export type ApiTestingBridge = {
   importSpec(scope: ApiScope, source: ApiSpecSource): Promise<ApiCatalog | null>;
   /** Raw, transient response for the Swagger "Try it out". Never use for reports, persistence or AI context. */
   execute(scope: ApiScope, operationKey: string, request: Scenario["steps"][number]["request"]): Promise<ApiResponse>;
-  cancel(scope: ApiScope): Promise<void>;
+  cancel(scope: ApiScope, runId?: string): Promise<void>;
   /** Last "Try it out" values per operation key of the scope's server; secrets only when the team shares them. */
   getDocInputs(scope: ApiScope): Promise<Record<string, ApiDocInput>>;
   forgetDocInput(scope: ApiScope, operationKey: string): Promise<void>;
@@ -257,7 +257,7 @@ export type ApiTestingBridge = {
   previewScenario(scope: ApiEnvironmentScope, source: string, bindings: Record<string, string>): Promise<ApiScenarioPreview>;
   saveScenario(scope: ApiEnvironmentScope, source: string, bindings: Record<string, string>, expectedUpdatedAt?: string, metadata?: ApiSidebarMetadata): Promise<SavedApiScenario>;
   saveScenarioDraft(scope: ApiEnvironmentScope, source: string, bindings: Record<string, string>, expectedUpdatedAt?: string, metadata?: ApiSidebarMetadata): Promise<SavedApiScenario>;
-  runScenario(scope: ApiEnvironmentScope, source: string, bindings: Record<string, string>, inputs: Record<string, Json>): Promise<ApiScenarioResult>;
+  runScenario(scope: ApiEnvironmentScope, source: string, bindings: Record<string, string>, inputs: Record<string, Json>, runId?: string): Promise<ApiScenarioResult>;
   recordBlockedScenario(scope: ApiEnvironmentScope, scenarioId: string, name: string): Promise<void>;
   getPendingScenarioInput(scope: ApiEnvironmentScope): Promise<ApiScenarioInputRequest | null>;
   submitScenarioInput(scope: ApiEnvironmentScope, submission: ApiScenarioInputSubmission): Promise<void>;

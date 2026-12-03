@@ -264,9 +264,14 @@ test("resolved requests are reported and body binding type errors explain the se
 
 test("cancellation, timeout and stop/continue do not dispatch dependent requests", async () => {
   let calls = 0;
-  const server = createServer((_req, res) => { calls++; res.writeHead(200); res.flushHeaders(); });
+  const server = createServer((req, res) => {
+    calls++;
+    if (req.url === "/headers") return;
+    res.writeHead(200);
+    res.flushHeaders();
+  });
   await new Promise<void>(r => server.listen(0, "127.0.0.1", r));
-  const options = { projectId: "p", environment: "dev", timeoutMs: 30, servers: { api: { baseUrl: `http://127.0.0.1:${(server.address() as { port: number }).port}` } } };
+  const options = { projectId: "p", environment: "dev", timeoutMs: 500, servers: { api: { baseUrl: `http://127.0.0.1:${(server.address() as { port: number }).port}` } } };
   const scenario = scenarioSchema.parse({ version: 1, id: "slow", name: "시간 초과", steps: [1, 2].map(i => ({ id: String(i), name: "단계", server: "api", api: { method: "GET", path: "/" } })) });
   try {
     const runner = new ApiRunner();
@@ -275,6 +280,12 @@ test("cancellation, timeout and stop/continue do not dispatch dependent requests
     assert.equal(calls, 1);
     assert.equal((await runner.run(scenario, { ...options, signal: AbortSignal.abort() })).status, "cancelled");
     assert.equal(calls, 1);
+    assert.equal(result.steps[0].httpStatus, 200);
+    assert.match(result.steps[0].error!, /응답 본문.*500ms/);
+    scenario.steps[0].api = { method: "GET", path: "/headers" };
+    const waitingForHeaders = await runner.run(scenario, options);
+    assert.deepEqual(waitingForHeaders.steps[0].failure, { kind: "timeout", timeoutMs: 500 });
+    assert.match(waitingForHeaders.steps[0].error!, /응답 헤더.*500ms/);
     const release = runner.globals.acquire("p");
     await assert.rejects(runner.run(scenario, options), /이미 실행/);
     // Globals are project-wide, so another environment of the same project is blocked too.
@@ -325,4 +336,51 @@ test("a 401 or 403 says what the step's authentication setting likely means", as
     assert.equal(await run("globals.token"), "HTTP 401 응답 (2xx 아님) · 인증 토큰(token)이 만료됐거나 맞지 않을 수 있습니다");
     assert.equal(await run("globals.token", "/forbidden"), "HTTP 403 응답 (2xx 아님) · 이 계정에 권한이 없을 수 있습니다");
   } finally { await new Promise<void>(r => server.close(() => r())); }
+});
+
+test("selection failure records the rule and continues checking the same response", async () => {
+  const server = createServer((_req, res) => res.end('{"items":[]}'));
+  await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+  try {
+    const scenario = scenarioSchema.parse({ version: 1, id: "selection", name: "선별", steps: [{
+      id: "list", server: "api", api: { method: "GET", path: "/" }, expect: [
+        { source: "body", pointer: "/items", select: { index: 2 }, operator: "exists" },
+        { source: "status", operator: "equals", value: 200 },
+      ],
+    }] });
+    const result = await new ApiRunner().run(scenario, { projectId: "p", environment: "dev", servers: { api: { baseUrl: `http://127.0.0.1:${(server.address() as { port: number }).port}` } } });
+    assert.equal(result.steps[0].status, "failed");
+    assert.deepEqual(result.steps[0].checks, [
+      { expect: 0, passed: false, reason: "응답 선별 실패: 3번째 항목이 없습니다." },
+      { expect: 1, passed: true },
+    ]);
+  } finally { server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve())); }
+});
+
+test("object schemas reject wrong top-level types before dispatch and respect nullable", async () => {
+  const received: unknown[] = [];
+  const server = createServer(async (req, res) => {
+    let body = "";
+    for await (const chunk of req) body += chunk;
+    received.push(JSON.parse(body));
+    res.end("{}");
+  });
+  await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+  try {
+    const scenario = scenarioSchema.parse({ version: 1, id: "object", name: "객체", onFailure: "continue",
+      steps: [[], "text", null, {}, null, null, { id: null }, { id: 2 }, 42, { id: "bad" }].map((body, i) => ({
+        id: String(i), server: "api", api: { operationId: i > 4 ? "union" : i === 4 ? "nullable" : "object" }, request: { body },
+      })),
+    });
+    const result = await new ApiRunner().run(scenario, {
+      projectId: "p", environment: "dev", servers: { api: { baseUrl: `http://127.0.0.1:${(server.address() as { port: number }).port}` } },
+      resolveOperation: (_server, api) => ({ method: "POST", path: "/", bodySchema: "operationId" in api && api.operationId === "union" ? { type: ["object", "null"], properties: { id: { type: ["integer", "null"] } } } : { type: "object", nullable: "operationId" in api && api.operationId === "nullable" } }),
+    });
+    assert.deepEqual(received, [{}, null, null, { id: null }, { id: 2 }]);
+    assert.deepEqual(result.steps.map(step => step.status), ["failed", "failed", "failed", "passed", "passed", "passed", "passed", "passed", "failed", "failed"]);
+    for (const [index, type] of ["array", "string", "null"].entries()) {
+      assert.equal(result.steps[index].failure?.kind, "request");
+      assert.match(result.steps[index].error!, new RegExp(`object.*${type}`));
+    }
+  } finally { server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve())); }
 });

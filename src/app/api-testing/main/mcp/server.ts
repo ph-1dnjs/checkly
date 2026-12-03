@@ -224,7 +224,7 @@ export class ApiMcpService {
     tool("save_suite", "스위트 생성/수정. scenarioIds 순서대로 실행하며 onFailure는 stop 또는 continue. 수정은 id와 최신 expectedUpdatedAt 필요. groupPath 생략 시 기존 그룹 유지, 빈 배열은 미분류.", { id: z.string().uuid().optional(), name: z.string().trim().min(1).max(100), scenarioIds: z.array(z.string().min(1).max(1000)).min(1).max(100), onFailure: z.enum(["stop", "continue"]), groupPath: groupPathArg, expectedUpdatedAt: z.string().optional() }, false, async ({ id, name, scenarioIds, onFailure, groupPath, expectedUpdatedAt }) => {
       const previous = id ? (await this.workspace.listSuites(scope.projectId)).find(item => item.id === id) : undefined;
       guard();
-      return this.workspace.saveSuite(scope.projectId, { id: id ?? randomUUID(), name, scenarioIds, onFailure, ...(groupPath !== undefined ? { groupPath } : previous?.groupPath ? { groupPath: previous.groupPath } : {}), ...(previous?.tags ? { tags: previous.tags } : {}) }, expectedUpdatedAt, grant);
+      return this.workspace.saveSuite(scope.projectId, { id: id ?? randomUUID(), name, scenarioIds, onFailure, ...(previous?.description !== undefined ? { description: previous.description } : {}), ...(groupPath !== undefined ? { groupPath } : previous?.groupPath ? { groupPath: previous.groupPath } : {}), ...(previous?.tags ? { tags: previous.tags } : {}) }, expectedUpdatedAt, grant);
     });
     tool("delete_suite", "스위트 삭제. Checkly 앱에서 사용자 확인 후 삭제하며, get_suite·list_suites의 최신 updatedAt을 expectedUpdatedAt으로 전달하세요. 취소되면 다시 요청하지 마세요.", { id: z.string().uuid(), expectedUpdatedAt: z.string() }, false, async ({ id, expectedUpdatedAt }) => {
       if (!this.hooks.confirm) throw new Error("이 앱에서는 삭제 확인을 받을 수 없어 MCP로 삭제할 수 없습니다. 사용자에게 앱에서 직접 삭제하도록 안내하세요");
@@ -316,6 +316,7 @@ export class ApiMcpService {
             const startedAt = new Date().toISOString();
             const runInputs = resolveMcpInputs(item.source, inputsByScenario[scenarioId] ?? {});
             const result = await this.workspace.runScenario(scope, item.source, item.bindings, runInputs, { runId, signal: run.controller.signal });
+            if (result.status === "cancelled") run.controller.abort();
             rows.push({ id: scenarioId, name, status: result.status, result: summarize(result, preview.scenario) });
             if (result.status !== "passed") produced.forEach(value => invalidated.add(value));
             else produced.forEach(value => invalidated.delete(value));

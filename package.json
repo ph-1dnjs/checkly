@@ -23,7 +23,7 @@
     "test:ai-tc": "cross-env PLAYWRIGHT_BROWSERS_PATH=0 tsx --test tests/ai-tc/*.test.ts",
     "test:ai-tc:desktop": "npm run build && cross-env PLAYWRIGHT_BROWSERS_PATH=0 tsx tests/ai-tc/desktop.e2e.ts",
     "test:mobile": "tsx --test tests/mobile-inspector/*.test.ts",
-    "test:api:desktop": "npm run build && tsx tests/api-testing/desktop.e2e.ts",
+    "test:api:desktop": "npm run build && tsx tests/api-testing/desktop.e2e.ts && tsx tests/api-testing/run-errors.desktop.e2e.ts",
     "test:supabase": "tsx --test tests/supabase/*.test.ts",
     "storybook": "storybook dev -p 6006",
     "build-storybook": "storybook build",
