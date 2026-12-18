@@ -1,4 +1,5 @@
 import type { Json } from "../shared/scenario";
+import { ApiBusyError } from "./errors";
 
 export class MissingValue extends Error {}
 export type Variables = Record<string, Json>;
@@ -59,7 +60,7 @@ export class GlobalStore {
   /** Globals are shared across environments, so only one run per project may write them. */
   acquire(project: string): () => void {
     const key = this.key(project);
-    if (this.active.has(key)) throw new Error("같은 프로젝트에서 이미 실행 중입니다");
+    if (this.active.has(key)) throw new ApiBusyError("RUN_BUSY", "같은 프로젝트에서 이미 실행 중입니다");
     this.active.add(key);
     return () => { this.active.delete(key); };
   }

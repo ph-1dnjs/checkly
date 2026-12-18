@@ -10,6 +10,9 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/
 import { ApiWorkspace } from "../../src/app/api-testing/main/workspace";
 import { ApiMcpService } from "../../src/app/api-testing/main/mcp/server";
 import { McpAutoStart } from "../../src/app/api-testing/main/mcp/auto-start";
+import { runProblem, requestProblem, scenarioSourceIssues } from "../../src/app/api-testing/main/mcp/diagnostics";
+import { mcpInstructions } from "../../src/app/api-testing/main/mcp/instructions";
+import { ApiBusyError } from "../../src/app/api-testing/main/errors";
 import type { ApiMcpRunEvent } from "../../src/app/api-testing/shared/workspace";
 
 const parse = (result: any) => { assert.equal(result.isError, undefined, JSON.stringify(result)); return JSON.parse(result.content[0].text); };
@@ -30,7 +33,7 @@ test("MCP: authenticated scoped discovery, authoring, conflicts, runs, cancellat
     await workspace.importSpec(scope, JSON.stringify({ openapi: "3.0.3", info: { title: "MCP", version: "1" }, paths: { "/test": { get: { summary: "조회", responses: { "200": { description: "성공" } } } } } }));
     await workspace.setGlobal({ projectId }, "token", "never-export-this");
     await assert.rejects(service.start({ projectId, environmentId: randomUUID() }));
-    const connection = await service.start(scopeWithoutServer(scope));
+    const connection = await service.start({ ...scopeWithoutServer(scope), permission: "execute" });
     assert.ok(connection.enabled);
     const headers = { Authorization: `Bearer ${connection.token}`, "Content-Type": "application/json" };
     assert.equal((await fetch(connection.url, { method: "POST" })).status, 401);
@@ -39,15 +42,15 @@ test("MCP: authenticated scoped discovery, authoring, conflicts, runs, cancellat
     assert.equal((await fetch(connection.url, { method: "POST", headers, body: "invalid" })).status, 400);
     assert.equal((await fetch(connection.url, { method: "POST", headers, body: JSON.stringify({ huge: "x".repeat(260_000) }) })).status, 413);
     await client.connect(new StreamableHTTPClientTransport(new URL(connection.url), { requestInit: { headers } }));
-    assert.match(client.getInstructions() ?? "", /목적을 한국어 1~2문장/);
-    assert.match(client.getInstructions() ?? "", /실제 영향은 빠뜨리지 않습니다/);
-    assert.match(client.getInstructions() ?? "", /description: \| 블록/);
-    assert.match(client.getInstructions() ?? "", /multipart/);
-    assert.match(client.getInstructions() ?? "", /kind: generated/);
-    assert.match(client.getInstructions() ?? "", /Content-Type과 boundary/);
-    assert.match(client.getInstructions() ?? "", /응답 배열 선별/);
-    assert.match(client.getInstructions() ?? "", /다른 페이지를 자동 조회하지 않습니다/);
-    assert.ok((await client.listTools()).tools.some(tool => tool.name === "save_scenario"));
+    assert.ok((client.getInstructions() ?? "").length < 1600);
+    assert.match(client.getInstructions() ?? "", /get_authoring_guide/);
+    const guide = parse(await client.callTool({ name: "get_authoring_guide", arguments: { topics: ["descriptions", "multipart", "arrays"] } }));
+    assert.match(JSON.stringify(guide), /목적을 한국어 1~2문장/);
+    assert.match(JSON.stringify(guide), /Content-Type과 boundary/);
+    assert.match(JSON.stringify(guide), /다른 페이지를 자동 조회하지 않습니다/);
+    const definitions = await client.listTools();
+    assert.ok(definitions.tools.some(tool => tool.name === "save_scenario"));
+    console.log(`MCP 초기 지침 ${client.getInstructions()!.length}자, 도구 ${definitions.tools.length}개 정의 ${JSON.stringify(definitions).length}자`);
     const call = async (name: string, args = {}) => parse(await client.callTool({ name, arguments: args }));
     const context = await call("get_context");
     assert.equal(context.project.id, projectId);
@@ -92,7 +95,13 @@ test("MCP: authenticated scoped discovery, authoring, conflicts, runs, cancellat
     ]);
     slow = true;
     const pending = await call("run_scenario", { id: saved.id, ...pin });
-    assert.equal((await client.callTool({ name: "run_scenario", arguments: { id: saved.id, ...pin } })).isError, true);
+    for (const name of ["run_scenario", "run_suite"]) {
+      const conflict = await client.callTool({ name, arguments: { id: randomUUID(), ...pin } });
+      assert.equal(conflict.isError, true);
+      assert.deepEqual(JSON.parse((conflict.content as { text: string }[])[0].text), {
+        errorCode: "RUN_BUSY", stage: "scheduling", nextAction: "현재 MCP 실행이 끝난 후 요청하세요.",
+      });
+    }
     await call("cancel_run", { runId: pending.runId });
     for (let i = 0; i < 100; i++) { result = await call("get_run", { runId: pending.runId }); if (result.state !== "running") break; await new Promise(r => setTimeout(r, 10)); }
     assert.equal(result.state, "cancelled");
@@ -118,10 +127,11 @@ test("MCP groups and suites preserve revisions, order and failure policy", async
   try {
     await workspace.saveProject({ id: projectId, name: "스위트", servers: [{ id: serverId, name: "API" }], environments: [{ id: environmentId, name: "dev", baseUrls: { [serverId]: `http://127.0.0.1:${(api.address() as { port: number }).port}` } }] });
     await workspace.importSpec(scope, JSON.stringify({ openapi: "3.0.3", info: { title: "test", version: "1" }, paths: Object.fromEntries(["/good", "/bad", "/last"].map(path => [path, { get: { responses: { "200": { description: "OK" } } } }])) }));
-    const connection = await service.start({ projectId, environmentId }); assert.ok(connection.enabled);
+    const connection = await service.start({ projectId, environmentId, permission: "execute" }); assert.ok(connection.enabled);
     await client.connect(new StreamableHTTPClientTransport(new URL(connection.url), { requestInit: { headers: { Authorization: `Bearer ${connection.token}` } } }));
     const call = async (name: string, args = {}) => parse(await client.callTool({ name, arguments: args }));
-    for (const phrase of ["단계 수만으로", "자동 정리는 보장되지 않습니다", "list_groups", "delete_suite"]) assert.ok(client.getInstructions()?.includes(phrase));
+    const planning = await call("get_authoring_guide", { topics: ["planning"] });
+    for (const phrase of ["단계 수만으로", "자동 정리는 보장되지 않습니다"]) assert.ok(JSON.stringify(planning).includes(phrase));
     const source = (name: string, endpoint: string) => `name: ${name}\nserver: API\nsteps:\n  - name: 호출\n    api: GET ${endpoint}\n`;
     const first = await call("save_scenario", { source: source("첫째", "/good"), groupPath: ["회원", "인증"] });
     let saved = await call("get_scenario", { id: first.id });
@@ -191,7 +201,7 @@ test("local stdio setup survives HTTP rotation, reports offline state and keeps 
     await workspace.saveProject({ id: projectId, name: "설치 테스트", servers: [{ id: serverId, name: "API" }], environments: [{ id: environmentId, name: "dev", baseUrls: { [serverId]: "http://127.0.0.1:1" } }, { id: prodId, name: "prod", baseUrls: { [serverId]: "http://127.0.0.1:1" } }] });
     await workspace.importSpec({ projectId, environmentId, serverId }, JSON.stringify({ openapi: "3.0.3", info: { title: "MCP", version: "1" }, paths: { "/test": { get: { summary: "조회", responses: { "200": { description: "성공" } } } } } }));
     const saved = await workspace.saveScenario({ projectId, environmentId }, "name: 환경 고정\nserver: API\nsteps:\n  - name: 조회\n    api: GET /test\n", {});
-    const first = await service.start({ projectId, environmentId });
+    const first = await service.start({ projectId, environmentId, permission: "execute" });
     assert.ok(first.enabled);
     assert.ok(!JSON.stringify(setup).includes(first.token));
     if (process.platform !== "win32") assert.equal((await stat(discovery)).mode & 0o777, 0o600);
@@ -201,14 +211,14 @@ test("local stdio setup survives HTTP rotation, reports offline state and keeps 
     await service.stop();
     await assert.rejects(readFile(discovery), { code: "ENOENT" });
     await assert.rejects(client.callTool({ name: "get_context", arguments: {} }), /Checkly 앱/);
-    const second = await service.start({ projectId, environmentId });
+    const second = await service.start({ projectId, environmentId, permission: "execute" });
     assert.ok(second.enabled);
     assert.notEqual(second.token, first.token);
     // Same client and same installed command reconnect without restarting or config edits.
     assert.equal(parse(await client.callTool({ name: "get_context", arguments: {} })).project.id, projectId);
     // The adapter silently follows a switch to prod; a run still pinned to dev must not execute there.
     await service.stop();
-    await service.start({ projectId, environmentId: prodId });
+    await service.start({ projectId, environmentId: prodId, permission: "execute" });
     const stale = await client.callTool({ name: "run_scenario", arguments: { id: saved.id, projectId, environmentId } });
     assert.equal(stale.isError, true);
     assert.match((stale.content as { text: string }[])[0].text, /바뀌었습니다/);
@@ -250,7 +260,7 @@ test("MCP: list_apis filters a large spec cheaply, get_api_spec reads only named
     await workspace.saveProject({ id: projectId, name: "목록", servers: [{ id: serverId, name: "API" }], environments: [{ id: environmentId, name: "dev", baseUrls: { [serverId]: "http://127.0.0.1:1" } }] });
     await workspace.importSpec({ ...scope, serverId }, JSON.stringify({ openapi: "3.0.3", info: { title: "목록", version: "1" }, paths }));
     await workspace.saveScenario(scope, "name: 로그인\nserver: API\nsteps:\n  - name: 로그인\n    api: POST /login\n    body: {loginId: a}\n    extract: [{pointer: /token, target: globals.accessToken}]\n", {});
-    const connection = await service.start(scope);
+    const connection = await service.start({ ...scope, permission: "execute" });
     assert.ok(connection.enabled);
     await client.connect(new StreamableHTTPClientTransport(new URL(connection.url), { requestInit: { headers: { Authorization: `Bearer ${connection.token}`, "Content-Type": "application/json" } } }));
     const call = async (name: string, args = {}) => parse(await client.callTool({ name, arguments: args }));
@@ -297,7 +307,7 @@ test("list_scenarios summarizes without bodies; delete_scenario needs the app us
     const loginScenario = await workspace.saveScenario({ projectId, environmentId }, "name: 로그인\ndescription: 토큰 저장\nserver: API\nsteps:\n  - name: 로그인\n    api: POST /login\n    auth: none\n    extract: [{ pointer: /token, target: globals.token }]\n", {});
     const ordersScenario = await workspace.saveScenario({ projectId, environmentId }, "name: 주문 조회\nserver: API\nsteps:\n  - name: 목록\n    api: GET /orders\n  - name: 다시\n    api: GET /orders\n", {});
     const suite = await workspace.saveSuite(projectId, { id: randomUUID(), name: "주문 흐름", scenarioIds: [loginScenario.id, ordersScenario.id], onFailure: "stop" });
-    const connection = await service.start({ projectId, environmentId });
+    const connection = await service.start({ projectId, environmentId, permission: "execute" });
     assert.ok(connection.enabled);
     await client.connect(new StreamableHTTPClientTransport(new URL(connection.url), { requestInit: { headers: { Authorization: `Bearer ${connection.token}` } } }));
     const call = async (name: string, args = {}) => parse(await client.callTool({ name, arguments: args }));
@@ -358,7 +368,7 @@ test("delete_scenario is refused without an app confirmation and when the grant 
 
     // The user approves only after the MCP connection was turned off: nothing is deleted.
     service = new ApiMcpService(workspace, undefined, { confirm: async () => { await service.stop(); return true; } });
-    connection = await service.start({ projectId, environmentId });
+    connection = await service.start({ projectId, environmentId, permission: "execute" });
     assert.ok(connection.enabled);
     const late = new Client({ name: "delete-late", version: "1" });
     await late.connect(new StreamableHTTPClientTransport(new URL(connection.url), { requestInit: { headers: { Authorization: `Bearer ${connection.token}` } } }));
@@ -386,4 +396,203 @@ test("MCP remembers the connection the user left on and forgets it when turned o
     await writeFile(file, "{broken");
     assert.equal(await autoStart.scope(), null);
   } finally { await rm(directory, { recursive: true, force: true }); }
+});
+
+test("MCP permissions are enforced on every call and retained across reconnects", async () => {
+  const directory = await mkdtemp(path.join(tmpdir(), "checkly-mcp-permission-"));
+  const workspace = new ApiWorkspace(directory), service = new ApiMcpService(workspace);
+  const scope = { projectId: randomUUID(), environmentId: randomUUID() }, serverId = randomUUID();
+  const autoStart = new McpAutoStart(path.join(directory, "auto.json"));
+  let client = new Client({ name: "permission", version: "1" });
+  try {
+    await workspace.saveProject({ id: scope.projectId, name: "권한", servers: [{ id: serverId, name: "API" }], environments: [{ id: scope.environmentId, name: "dev", baseUrls: { [serverId]: "http://127.0.0.1:1" } }] });
+    await workspace.importSpec({ ...scope, serverId }, JSON.stringify({ openapi: "3.0.3", info: { title: "권한", version: "1" }, paths: { "/x": { get: { responses: { "200": { description: "OK" } } } } } }));
+    const saved = await workspace.saveScenario(scope, "name: 권한 검사\nserver: API\nsteps:\n  - name: 호출\n    api: GET /x\n", {});
+    for (const permission of ["read", "write", "execute"] as const) {
+      const connection = await service.start({ ...scope, permission }); assert.ok(connection.enabled);
+      await autoStart.remember(connection);
+      assert.equal((await autoStart.scope())?.permission, permission);
+      client = new Client({ name: "permission", version: "1" });
+      await client.connect(new StreamableHTTPClientTransport(new URL(connection.url), { requestInit: { headers: { Authorization: `Bearer ${connection.token}` } } }));
+      const call = (name: string, args = {}) => client.callTool({ name, arguments: args });
+      assert.equal(parse(await call("get_context")).permission, permission);
+      const save = await call("save_suite", { name: "빈 참조", scenarioIds: [saved.id], onFailure: "stop" });
+      if (permission === "read") {
+        const denied = JSON.parse((save.content as any)[0].text);
+        assert.equal(denied.errorCode, "PERMISSION_DENIED");
+        assert.match(denied.nextAction, /조회만 허용/);
+      }
+      else assert.equal(save.isError, undefined, JSON.stringify(save));
+      const run = await call("run_scenario", { ...scope, id: "missing" });
+      if (permission !== "execute") {
+        const denied = JSON.parse((run.content as any)[0].text);
+        assert.equal(denied.errorCode, "PERMISSION_DENIED");
+        assert.match(denied.nextAction, /실행을 허용하지 않습니다/);
+      }
+      else assert.match((run.content as any)[0].text, /시나리오를 찾을 수 없습니다/);
+      await client.close();
+    }
+    const defaultConnection = await service.start(scope); assert.ok(defaultConnection.enabled);
+    assert.equal(defaultConnection.permission, "write");
+  } finally { await client.close(); await service.stop(); await rm(directory, { recursive: true, force: true }); }
+});
+
+test("MCP separates validity from readiness, identifies input failures and paginates large results", async () => {
+  const directory = await mkdtemp(path.join(tmpdir(), "checkly-mcp-readiness-"));
+  const workspace = new ApiWorkspace(directory), service = new ApiMcpService(workspace), client = new Client({ name: "readiness", version: "1" });
+  const scope = { projectId: randomUUID(), environmentId: randomUUID() }, serverId = randomUUID();
+  let requests = 0;
+  const api = createServer((_req, res) => { requests++; res.end('{}'); });
+  await new Promise<void>(resolve => api.listen(0, "127.0.0.1", resolve));
+  try {
+    await workspace.saveProject({ id: scope.projectId, name: "준비", servers: [{ id: serverId, name: "API" }], environments: [{ id: scope.environmentId, name: "dev", baseUrls: { [serverId]: `http://127.0.0.1:${(api.address() as any).port}` } }] });
+    const huge = "설명".repeat(130_000);
+    await workspace.importSpec({ ...scope, serverId }, JSON.stringify({ openapi: "3.0.3", info: { title: "준비", version: "1" }, paths: { "/test": { get: { description: huge, responses: { "200": { description: "OK" } } } } } }));
+    const connection = await service.start({ ...scope, permission: "execute" }); assert.ok(connection.enabled);
+    await client.connect(new StreamableHTTPClientTransport(new URL(connection.url), { requestInit: { headers: { Authorization: `Bearer ${connection.token}` } } }));
+    const call = async (name: string, args = {}) => parse(await client.callTool({ name, arguments: args }));
+    const source = "name: 준비\nserver: API\nauth: globals.token\nsteps:\n  - name: 호출\n    api: GET /test\n";
+    let validation = await call("validate_scenario", { source });
+    assert.equal(validation.valid, true); assert.equal(validation.readyToRun, false);
+    assert.ok(validation.executionIssues.length);
+    const saved = await call("save_scenario", { source });
+    const blocked = await client.callTool({ name: "run_scenario", arguments: { id: saved.id, ...scope } });
+    assert.equal(JSON.parse((blocked.content as any)[0].text).errorCode, "ENVIRONMENT_NOT_READY");
+    assert.equal(requests, 0);
+    const inputSource = source.replace("auth: globals.token\n", "") + "    inputs: [{name: code}]\n    query: {code: '{{inputs.code}}'}\n";
+    validation = await call("validate_scenario", { source: inputSource });
+    assert.equal(validation.readyToRun, true);
+    assert.deepEqual(validation.requiredInputs, [{ step: 1, name: "code", type: "string", hasDefault: false }]);
+    const inputSaved = await call("save_scenario", { source: inputSource });
+    const { runId } = await call("run_scenario", { id: inputSaved.id, ...scope });
+    let run;
+    for (let i = 0; i < 100; i++) { run = await call("get_run", { runId }); if (run.state !== "running") break; await new Promise(r => setTimeout(r, 10)); }
+    assert.equal(run.state, "blocked");
+    assert.equal(run.result.steps[0].diagnostic.errorCode, "INPUT_REQUIRED");
+    assert.deepEqual(run.result.steps[0].inputs, [{ name: "code", provided: false }]);
+    assert.equal(requests, 0);
+    // The bounded, scoped snapshot provides a usable recovery path even for a single huge API.
+    const large = await call("get_api_spec", { apis: ["GET /test"] });
+    assert.ok(large.resultId); assert.ok(large.length > 240_000);
+    let text = "", offset: number | undefined = 0;
+    while (offset !== undefined) { const chunk = await call("read_result", { resultId: large.resultId, offset }); text += chunk.chunk; offset = chunk.nextOffset; }
+    assert.equal(JSON.parse(text).apis[0].description, huge);
+    const second = await call("list_scenarios", { limit: 1 }); assert.equal(second.nextOffset, 1);
+    assert.equal((await call("list_scenarios", { offset: second.nextOffset, limit: 1 })).nextOffset, undefined);
+    await workspace.setGlobal({ projectId: scope.projectId }, "one", "never-export-this"); await workspace.setGlobal({ projectId: scope.projectId }, "two", "never-export-this");
+    const context = await call("get_context", { limit: 1 }); assert.equal(context.globalsPage.nextOffset, 1);
+    assert.ok(!JSON.stringify(context).includes("never-export-this"));
+    for (let i = 0; i < 3; i++) await call("save_suite", { name: `suite ${i}`, scenarioIds: [saved.id], onFailure: "stop" });
+    const suites = await call("list_suites", { limit: 2 }); assert.equal(suites.nextOffset, 2); assert.equal(suites.items[0].scenarioIds, undefined);
+    assert.equal((await call("list_suites", { query: "suite 2" })).total, 1);
+    await client.close(); await service.stop();
+    const next = await service.start(scope); assert.ok(next.enabled);
+    const reconnected = new Client({ name: "reconnect", version: "1" });
+    try {
+      await reconnected.connect(new StreamableHTTPClientTransport(new URL(next.url), { requestInit: { headers: { Authorization: `Bearer ${next.token}` } } }));
+      const expired = await reconnected.callTool({ name: "read_result", arguments: { resultId: large.resultId } });
+      assert.equal(JSON.parse((expired.content as any)[0].text).errorCode, "RESULT_EXPIRED");
+    } finally { await reconnected.close(); }
+  } finally { await client.close(); await service.stop(); api.closeAllConnections(); await new Promise<void>(resolve => api.close(() => resolve())); await rm(directory, { recursive: true, force: true }); }
+});
+
+test("MCP hides unexpected tool and run exceptions, including validation errors", async t => {
+  const directory = await mkdtemp(path.join(tmpdir(), "checkly-mcp-errors-"));
+  const workspace = new ApiWorkspace(directory), service = new ApiMcpService(workspace);
+  const client = new Client({ name: "errors", version: "1" });
+  const scope = { projectId: randomUUID(), environmentId: randomUUID() }, serverId = randomUUID();
+  const secret = "private-token-do-not-export";
+  const source = "name: 오류 검사\nserver: API\nsteps:\n  - name: 호출\n    api: GET /test\n";
+  const requestFailure = { errorCode: "REQUEST_FAILED", stage: "request", nextAction: "앱의 연결 상태를 확인한 뒤 다시 요청하세요." };
+  const assertHidden = (result: unknown) => assert.ok(!JSON.stringify(result).includes(secret), "exception text must stay inside the app");
+  const errorDetail = (result: any) => {
+    assert.equal(result.isError, true);
+    assertHidden(result);
+    return JSON.parse(result.content[0].text);
+  };
+  try {
+    await workspace.saveProject({ id: scope.projectId, name: "오류", servers: [{ id: serverId, name: "API" }], environments: [{ id: scope.environmentId, name: "dev", baseUrls: { [serverId]: "http://127.0.0.1:1" } }] });
+    await workspace.importSpec({ ...scope, serverId }, JSON.stringify({ openapi: "3.0.3", info: { title: "오류", version: "1" }, paths: { "/test": { get: { responses: { "200": { description: "OK" } } } } } }));
+    const saved = await workspace.saveScenario(scope, source, {});
+    const suite = await workspace.saveSuite(scope.projectId, { id: randomUUID(), name: "오류 묶음", scenarioIds: [saved.id], onFailure: "stop" });
+    const connection = await service.start({ ...scope, permission: "execute" }); assert.ok(connection.enabled);
+    await client.connect(new StreamableHTTPClientTransport(new URL(connection.url), { requestInit: { headers: { Authorization: `Bearer ${connection.token}` } } }));
+    const call = (name: string, args = {}) => client.callTool({ name, arguments: args });
+
+    // Public MCP responses must not include thrown Error messages, causes, or non-Error values.
+    for (const thrown of [new Error(`storage failed: ${secret}`, { cause: new Error(secret) }), secret]) {
+      const mocked = t.mock.method(workspace, "listScenarios", async () => { throw thrown; });
+      try { assert.deepEqual(errorDetail(await call("list_scenarios")), requestFailure); }
+      finally { mocked.mock.restore(); }
+    }
+    const saveMock = t.mock.method(workspace, "saveScenario", async () => { throw new Error(secret); });
+    try { assert.deepEqual(errorDetail(await call("save_scenario", { source })), requestFailure); }
+    finally { saveMock.mock.restore(); }
+
+    // Invalid YAML stays a validation response, with no parser source snippet.
+    const invalid = parse(await call("validate_scenario", { source: `name: [${secret}` }));
+    assert.equal(invalid.valid, false); assert.equal(invalid.readyToRun, false);
+    assert.match(invalid.issues[0], /^1행 \d+열: YAML 문법 오류\(/); assertHidden(invalid);
+    // Schema problems say which field to fix.
+    const missing = parse(await call("validate_scenario", { source: "name: 단계 없음\nserver: API\n" }));
+    assert.equal(missing.valid, false);
+    assert.ok(missing.issues.some((issue: string) => issue.startsWith("steps")), JSON.stringify(missing.issues));
+    const previewMock = t.mock.method(workspace, "previewScenario", async () => { throw new Error(secret); });
+    try {
+      assert.deepEqual(errorDetail(await call("validate_scenario", { source })), requestFailure);
+      assert.deepEqual(errorDetail(await call("run_scenario", { ...scope, id: saved.id })), requestFailure);
+    } finally { previewMock.mock.restore(); }
+
+    // Asynchronous run failures are also safe, for both single scenarios and suites.
+    const runMock = t.mock.method(workspace, "runScenario", async () => { throw new Error(secret); });
+    try {
+      for (const [tool, id] of [["run_scenario", saved.id], ["run_suite", suite.id]]) {
+        const started = parse(await call(tool, { ...scope, id }));
+        let run;
+        for (let i = 0; i < 100; i++) {
+          run = parse(await call("get_run", { runId: started.runId }));
+          if (run.state !== "running") break;
+          await new Promise(resolve => setTimeout(resolve, 10));
+        }
+        assert.equal(run.state, "blocked"); assertHidden(run);
+        const detail: { errorCode: string; stage: string; nextAction: string } = tool === "run_suite" ? run.result.scenarios[0].diagnostic : run.result;
+        assert.equal(detail.errorCode, "RUN_UNAVAILABLE");
+        assert.equal(detail.stage, "execution"); assert.ok(detail.nextAction);
+      }
+    } finally { runMock.mock.restore(); }
+  } finally { await client.close(); await service.stop(); await rm(directory, { recursive: true, force: true }); }
+});
+
+test("MCP diagnostics classify busy locks by type and explain source problems", () => {
+  assert.equal(runProblem(new ApiBusyError("RUN_BUSY", "같은 프로젝트에서 이미 실행 중입니다")).errorCode, "RUN_BUSY");
+  assert.equal(requestProblem(new ApiBusyError("PROJECT_BUSY", "아무 문구")).errorCode, "PROJECT_BUSY");
+  // A plain Error with the same words is no longer treated as a lock.
+  assert.equal(runProblem(new Error("이 프로젝트에서 이미 실행 중입니다")).errorCode, "RUN_UNAVAILABLE");
+  const source = "name: x\nsteps: [secret-value\n";
+  let thrown: unknown;
+  try { JSON.parse("{"); } catch (error) { thrown = error; }
+  const issues = scenarioSourceIssues(thrown, source);
+  assert.match(issues[0], /행 \d+열: YAML 문법 오류/);
+  assert.ok(!issues.join("").includes("secret-value"));
+  assert.match(mcpInstructions, /hasValue false, ask the user before running its producer/);
+});
+
+test("run_scenario names the datetime input whose value is invalid", async () => {
+  const directory = await mkdtemp(path.join(tmpdir(), "checkly-mcp-input-"));
+  const workspace = new ApiWorkspace(directory), service = new ApiMcpService(workspace);
+  const client = new Client({ name: "input", version: "1" });
+  const scope = { projectId: randomUUID(), environmentId: randomUUID() }, serverId = randomUUID();
+  try {
+    await workspace.saveProject({ id: scope.projectId, name: "입력", servers: [{ id: serverId, name: "API" }], environments: [{ id: scope.environmentId, name: "dev", baseUrls: { [serverId]: "http://127.0.0.1:1" } }] });
+    await workspace.importSpec({ ...scope, serverId }, JSON.stringify({ openapi: "3.0.3", info: { title: "입력", version: "1" }, paths: { "/x": { get: { responses: { "200": { description: "OK" } } } } } }));
+    const saved = await workspace.saveScenario(scope, "name: 날짜 입력\nserver: API\nsteps:\n  - name: 호출\n    api: GET /x\n    inputs: [{name: startAt, type: datetime}]\n    query: {from: \"{{inputs.startAt}}\"}\n", {});
+    const connection = await service.start({ ...scope, permission: "execute" }); assert.ok(connection.enabled);
+    await client.connect(new StreamableHTTPClientTransport(new URL(connection.url), { requestInit: { headers: { Authorization: `Bearer ${connection.token}` } } }));
+    const result: any = await client.callTool({ name: "run_scenario", arguments: { ...scope, id: saved.id, inputs: { startAt: "tomorrow-ish" } } });
+    assert.equal(result.isError, true);
+    const detail = JSON.parse(result.content[0].text);
+    assert.equal(detail.errorCode, "INPUT_INVALID");
+    assert.match(detail.nextAction, /'startAt'/);
+    assert.ok(!result.content[0].text.includes("tomorrow-ish"));
+  } finally { await client.close(); await service.stop(); await rm(directory, { recursive: true, force: true }); }
 });

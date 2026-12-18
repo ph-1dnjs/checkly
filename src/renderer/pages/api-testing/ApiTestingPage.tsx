@@ -69,7 +69,7 @@ export function ApiTestingPage({ selections, onDirtyChange, onRunAction, onOpenS
   useEffect(() => {
     if (!bridge || !mcpStatus.enabled || mcpStatus.projectId !== projectId || !environmentId || mcpStatus.environmentId === environmentId) return;
     let live = true;
-    void bridge.startMcp({ projectId, environmentId }).then(status => { if (live) setMcpStatus(status); }).catch(() => {
+    void bridge.startMcp({ projectId, environmentId, permission: mcpStatus.permission }).then(status => { if (live) setMcpStatus(status); }).catch(() => {
       void bridge.getMcpStatus().then(status => { if (live) setMcpStatus(status); });
     });
     return () => { live = false; };

@@ -13,6 +13,7 @@ import { groupMissingGlobals, stepNumbersText } from "../shared/preflight-issues
 import { aiCatalogDetails, createAuthorPrompt, splitAiBundle, withGeneratedId, type AiBundle } from "./ai-context";
 import { FileStore, type ApiStore, type ScenarioRename } from "./store";
 import { TeamStore, type ApiTeamContext, type TeamSpecAccount } from "./team-store";
+import { ApiBusyError } from "./errors";
 
 export const scopeSchema = z.object({ projectId: z.string().uuid(), serverId: z.string().uuid(), environmentId: z.string().uuid() }).strict();
 const projectScopeSchema = z.object({ projectId: z.string().uuid() }).strict();
@@ -123,7 +124,7 @@ export class ApiWorkspace {
     return () => { const count = (this.syncing.get(projectId) ?? 1) - 1; if (count) this.syncing.set(projectId, count); else this.syncing.delete(projectId); };
   }
   private assertAvailable(projectId: string) {
-    if (this.maintenance.has(projectId)) throw new Error("프로젝트 변경 중입니다. 잠시 후 다시 시도하세요");
+    if (this.maintenance.has(projectId)) throw new ApiBusyError("PROJECT_BUSY", "프로젝트 변경 중입니다. 잠시 후 다시 시도하세요");
   }
   private async mutate<T>(projectId: string, action: () => Promise<T>): Promise<T> {
     const pending = this.queue.then(async () => {
@@ -1097,7 +1098,7 @@ export class ApiWorkspace {
     for (const key of Object.keys(servers)) catalogs.set(key, await this.getCatalog({ ...scope, serverId: bindings[key] ?? key }));
     const runKey = `${scope.projectId}:${scope.environmentId}`;
     this.assertAvailable(scope.projectId);
-    if (this.projectIsActive(scope.projectId)) throw new Error("이 프로젝트에서 이미 실행 중입니다");
+    if (this.projectIsActive(scope.projectId)) throw new ApiBusyError("RUN_BUSY", "이 프로젝트에서 이미 실행 중입니다");
     const controller = new AbortController();
     options.signal?.throwIfAborted();
     const abort = () => controller.abort();

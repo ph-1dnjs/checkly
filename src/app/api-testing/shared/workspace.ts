@@ -163,13 +163,16 @@ export type ApiMcpSetupFormat = "codex" | "claude" | "json";
 /** A run an external AI started over MCP, handed to the renderer so the scenario screen can show its full trace. */
 export type ApiMcpRunEvent = { projectId: string; environmentId: string; scenarioId: string; result: ApiScenarioResult; preview: ApiScenarioPreview; bindings: Record<string, string>; startedAt: string; completedAt: string };
 
-export type ApiMcpStatus = { enabled: false } | { enabled: true; projectId: string; environmentId: string; url: string; token: string };
+export type ApiMcpPermission = "read" | "write" | "execute";
+export type ApiMcpScope = ApiEnvironmentScope & { permission?: ApiMcpPermission };
+
+export type ApiMcpStatus = { enabled: false } | { enabled: true; projectId: string; environmentId: string; permission: ApiMcpPermission; url: string; token: string };
 
 export type ApiTestingBridge = {
   getMcpSetup(): Promise<ApiMcpSetup>;
   copyMcpSetup(format: ApiMcpSetupFormat): Promise<void>;
   getMcpStatus(): Promise<ApiMcpStatus>;
-  startMcp(scope: ApiEnvironmentScope): Promise<ApiMcpStatus>;
+  startMcp(scope: ApiMcpScope): Promise<ApiMcpStatus>;
   stopMcp(projectId?: string): Promise<ApiMcpStatus>;
   onMcpRun(listener: (event: ApiMcpRunEvent) => void): () => void;
   /** Which AI CLIs are installed and the project's chat settings (desktop app only). */
