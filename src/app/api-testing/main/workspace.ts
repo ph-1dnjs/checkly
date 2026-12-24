@@ -844,7 +844,7 @@ export class ApiWorkspace {
   }
 
   private parseSource(source: string): Scenario {
-    if (typeof source !== "string" || Buffer.byteLength(source) > 1_000_000) throw new Error("시나리오 YAML은 1MB 이하로 입력하세요");
+    if (typeof source !== "string" || Buffer.byteLength(source) > 1_000_000) throw invalidScenario(["시나리오 YAML은 1MB 이하로 입력하세요"]);
     try { return pruneUnusedBrokenBindings(parseScenario(source)); }
     catch (e) {
       if (e instanceof z.ZodError) throw invalidScenario(e.issues.map(i => `${i.path.join(".") || "시나리오"}: ${i.message}`));
