@@ -154,6 +154,11 @@ async function main() {
       });
     }
     await expect.poll(() => !!releasePing).toBe(true);
+    // Running in the app meanwhile explains the conflict in plain words: no IPC prefix or class name.
+    await page.getByLabel("시나리오·스위트 검색").fill("MCP 핑");
+    await page.getByRole("button", { name: "MCP 핑", exact: true }).first().click();
+    await page.getByRole("button", { name: "실행", exact: true }).click();
+    await expect(page.getByText("이 프로젝트에서 이미 실행 중입니다", { exact: true })).toBeVisible();
     await page.getByRole("button", { name: "설정", exact: true }).click();
     holdPing = false;
     releasePing!();

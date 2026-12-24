@@ -13,7 +13,7 @@ import { groupMissingGlobals, stepNumbersText } from "../shared/preflight-issues
 import { aiCatalogDetails, createAuthorPrompt, splitAiBundle, withGeneratedId, type AiBundle } from "./ai-context";
 import { FileStore, type ApiStore, type ScenarioRename } from "./store";
 import { TeamStore, type ApiTeamContext, type TeamSpecAccount } from "./team-store";
-import { ApiBusyError } from "./errors";
+import { ApiBusyError, ApiRejectedError } from "./errors";
 
 export const scopeSchema = z.object({ projectId: z.string().uuid(), serverId: z.string().uuid(), environmentId: z.string().uuid() }).strict();
 const projectScopeSchema = z.object({ projectId: z.string().uuid() }).strict();
@@ -60,6 +60,7 @@ function aiGroupPath(group?: string): { path?: string[]; error?: string } {
   const parsed = sidebarMetadataSchema.safeParse({ groupPath: group.split("/").map(part => part.trim()).filter(Boolean) });
   return parsed.success ? { path: parsed.data.groupPath } : { error: `그룹 '${group}'을 쓸 수 없습니다: ${parsed.error.issues[0]?.message ?? "형식 오류"}` };
 }
+const invalidScenario = (issues: string[]) => new ApiRejectedError("INVALID_SCENARIO", issues.join("\n"), issues);
 export type ApiScenarioRunOptions = {
   signal?: AbortSignal;
   runId?: string;
@@ -128,7 +129,7 @@ export class ApiWorkspace {
   }
   private async mutate<T>(projectId: string, action: () => Promise<T>): Promise<T> {
     const pending = this.queue.then(async () => {
-      if (this.syncing.has(projectId) || [...this.active.keys()].some(k => k.startsWith(`${projectId}:`))) throw new Error("실행·명세 동기화 중에는 삭제하거나 설정을 변경할 수 없습니다");
+      if (this.syncing.has(projectId) || [...this.active.keys()].some(k => k.startsWith(`${projectId}:`))) throw new ApiBusyError(this.syncing.has(projectId) ? "PROJECT_BUSY" : "RUN_BUSY", "실행·명세 동기화 중에는 삭제하거나 설정을 변경할 수 없습니다");
       this.maintenance.add(projectId);
       try { return await action(); } finally { this.maintenance.delete(projectId); }
     });
@@ -232,7 +233,7 @@ export class ApiWorkspace {
     const id = z.string().min(1).max(1000).parse(rawId);
     return this.mutate(projectId, async () => {
       await this.requireProject(projectId);
-      if (!await this.store().deleteScenario(projectId, id, revision)) throw new Error("시나리오가 변경되었습니다. 최신 목록에서 다시 선택하세요");
+      if (!await this.store().deleteScenario(projectId, id, revision)) throw new ApiRejectedError("VERSION_CONFLICT", "시나리오가 변경되었습니다. 최신 목록에서 다시 선택하세요");
     });
   }
 
@@ -817,13 +818,14 @@ export class ApiWorkspace {
     const action = this.queue.then(async () => {
       signal?.throwIfAborted();
       const scenarios = await this.listScenarios(projectId);
-      if (suite.scenarioIds.some(id => !scenarios.some(item => item.id === id && !item.draft))) throw new Error("저장된 실행 가능 시나리오만 묶음에 추가하세요");
+      const unavailable = suite.scenarioIds.filter(id => !scenarios.some(item => item.id === id && !item.draft));
+      if (unavailable.length) throw new ApiRejectedError("SCENARIO_NOT_FOUND", "저장된 실행 가능 시나리오만 묶음에 추가하세요", unavailable);
       const previous = (await this.listSuites(projectId)).find(item => item.id === suite.id);
       // Authorship is the team database's to stamp; file mode keeps none.
       const item: SavedApiSuite = { ...suite, updatedAt: new Date(Math.max(Date.now(), previous ? Date.parse(previous.updatedAt) + 1 : 0)).toISOString() };
       signal?.throwIfAborted();
       const stored = await this.store().putSuite(projectId, item, expectedUpdatedAt);
-      if (!stored) throw new Error("묶음이 변경되었습니다. 최신 목록에서 다시 선택하세요");
+      if (!stored) throw new ApiRejectedError(expectedUpdatedAt ? "VERSION_CONFLICT" : "VERSION_REQUIRED", "묶음이 변경되었습니다. 최신 목록에서 다시 선택하세요");
       return stored;
     });
     this.queue = action.catch(() => undefined);
@@ -835,7 +837,7 @@ export class ApiWorkspace {
     const id = z.string().uuid().parse(rawId);
     const action = this.queue.then(async () => {
       await this.requireProject(projectId);
-      if (!await this.store().deleteSuite(projectId, id, expectedUpdatedAt)) throw new Error("묶음이 변경되었습니다. 최신 목록에서 다시 선택하세요");
+      if (!await this.store().deleteSuite(projectId, id, expectedUpdatedAt)) throw new ApiRejectedError("VERSION_CONFLICT", "묶음이 변경되었습니다. 최신 목록에서 다시 선택하세요");
     });
     this.queue = action.catch(() => undefined);
     return action;
@@ -845,10 +847,10 @@ export class ApiWorkspace {
     if (typeof source !== "string" || Buffer.byteLength(source) > 1_000_000) throw new Error("시나리오 YAML은 1MB 이하로 입력하세요");
     try { return pruneUnusedBrokenBindings(parseScenario(source)); }
     catch (e) {
-      if (e instanceof z.ZodError) throw new Error(e.issues.map(i => `${i.path.join(".") || "시나리오"}: ${i.message}`).join("\n"));
+      if (e instanceof z.ZodError) throw invalidScenario(e.issues.map(i => `${i.path.join(".") || "시나리오"}: ${i.message}`));
       // Retired syntax, undefined inputs, future step references: the message says how to fix it.
-      if (e instanceof ScenarioFormatError) throw new Error(e.message);
-      throw new Error("YAML 문법이 올바르지 않습니다. 들여쓰기와 중복 키를 확인하세요");
+      if (e instanceof ScenarioFormatError) throw invalidScenario(e.message.split("\n"));
+      throw invalidScenario(["YAML 문법이 올바르지 않습니다. 들여쓰기와 중복 키를 확인하세요"]);
     }
   }
 
@@ -1053,7 +1055,7 @@ export class ApiWorkspace {
       // Validate inside the queue so project/server changes queued earlier are already applied
       // and ones queued later see this scenario when checking references.
       const preview = await this.previewScenario(input, source, bindings);
-      if (!draft && !allowIssues && preview.issues.length) throw new Error(preview.issues.join("\n"));
+      if (!draft && !allowIssues && preview.issues.length) throw invalidScenario(preview.issues);
       const { project } = await this.environment(input);
       const previous = (await this.listScenarios(input.projectId)).find(s => s.id === preview.scenario.id);
       const named = { ...preview.scenario, steps: preview.scenario.steps.map(step => ({ ...step, server: project.servers.find(server => server.id === step.server)?.name ?? step.server })) };
@@ -1066,7 +1068,9 @@ export class ApiWorkspace {
       signal?.throwIfAborted();
       const stored = await this.store().putScenario(input.projectId, item, expectedUpdatedAt);
       // With the version that was read: it changed meanwhile (a teammate or another screen saved first).
-      if (!stored) throw new Error(expectedUpdatedAt ? "그 사이 다른 곳(팀원·다른 화면)에서 이 시나리오를 저장했습니다. 목록에서 최신 시나리오를 열어 다시 수정하세요" : "같은 ID의 시나리오가 있습니다. 목록에서 최신 시나리오를 열어 수정하세요");
+      if (!stored) throw expectedUpdatedAt
+        ? new ApiRejectedError("VERSION_CONFLICT", "그 사이 다른 곳(팀원·다른 화면)에서 이 시나리오를 저장했습니다. 목록에서 최신 시나리오를 열어 다시 수정하세요")
+        : new ApiRejectedError("VERSION_REQUIRED", "같은 ID의 시나리오가 있습니다. 목록에서 최신 시나리오를 열어 수정하세요");
       return stored;
     });
     this.queue = action.catch(() => undefined);

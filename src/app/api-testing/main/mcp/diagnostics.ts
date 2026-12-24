@@ -1,6 +1,6 @@
 import { parseDocument } from "yaml";
 import { z } from "zod";
-import { ApiBusyError } from "../errors";
+import { ApiBusyError, ApiRejectedError } from "../errors";
 import { ScenarioFormatError } from "../../shared/scenario";
 import type { ApiScenarioPreview } from "../../shared/workspace";
 
@@ -20,15 +20,23 @@ const busy = {
   RUN_BUSY: { errorCode: "RUN_BUSY", stage: "scheduling", nextAction: "앱의 프로젝트 실행이 끝난 뒤 다시 요청하세요." },
   PROJECT_BUSY: { errorCode: "PROJECT_BUSY", stage: "scheduling", nextAction: "프로젝트 변경이 끝난 뒤 다시 요청하세요." },
 } as const;
+/** Sending the same request again fails again, so each says what to change first. */
+const rejected = {
+  INVALID_SCENARIO: { errorCode: "INVALID_SCENARIO", stage: "validation", nextAction: "issues를 고치고 validate_scenario로 확인한 뒤 다시 요청하세요." },
+  SCENARIO_NOT_FOUND: { errorCode: "SCENARIO_NOT_FOUND", stage: "lookup", nextAction: "issues의 시나리오 ID는 없거나 초안입니다. list_scenarios에서 저장된 시나리오를 확인한 뒤 다시 요청하세요." },
+  VERSION_CONFLICT: { errorCode: "VERSION_CONFLICT", stage: "validation", nextAction: "그 사이 저장된 내용이 바뀌었습니다. get_scenario 또는 get_suite로 최신 내용을 확인해 반영하고, 그 updatedAt을 expectedUpdatedAt으로 전달하세요." },
+  VERSION_REQUIRED: { errorCode: "VERSION_REQUIRED", stage: "validation", nextAction: "같은 ID가 이미 있습니다. 수정하려면 get_scenario 또는 get_suite의 updatedAt을 expectedUpdatedAt으로 전달하고, 새로 만들려면 id를 빼고 요청하세요." },
+} as const;
 export function runProblem(error: unknown, cancelled = false) {
   if (cancelled) return { errorCode: "CANCELLED", stage: "execution", nextAction: "사용자가 실행을 취소했습니다." };
   if (error instanceof McpProblem) return error.detail;
   if (error instanceof ApiBusyError) return busy[error.code];
+  if (error instanceof ApiRejectedError) return { ...rejected[error.code], ...(error.issues.length ? { issues: error.issues.slice(0, 20) } : {}) };
   if (error instanceof Error && error.message === "dependency") return { errorCode: "DEPENDENCY_FAILED", stage: "dependency", nextAction: "앞 시나리오의 전역변수 생성 실패를 해결하세요." };
   return { errorCode: "RUN_UNAVAILABLE", stage: "execution", nextAction: "validate_scenario를 확인하고 앱의 최근 실행에서 상세 원인을 확인하세요." };
 }
 
-/** Tool-level failures have their own fallback; known scheduling problems keep their actionable codes. */
+/** Tool-level failures have their own fallback; known problems keep their actionable codes. */
 export function requestProblem(error: unknown) {
   const problem = runProblem(error);
   return problem.errorCode !== "RUN_UNAVAILABLE" ? problem : {

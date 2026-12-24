@@ -12,7 +12,7 @@ import { ApiMcpService } from "../../src/app/api-testing/main/mcp/server";
 import { McpAutoStart } from "../../src/app/api-testing/main/mcp/auto-start";
 import { runProblem, requestProblem, scenarioSourceIssues } from "../../src/app/api-testing/main/mcp/diagnostics";
 import { mcpInstructions } from "../../src/app/api-testing/main/mcp/instructions";
-import { ApiBusyError } from "../../src/app/api-testing/main/errors";
+import { ApiBusyError, ApiRejectedError } from "../../src/app/api-testing/main/errors";
 import type { ApiMcpRunEvent } from "../../src/app/api-testing/shared/workspace";
 
 const parse = (result: any) => { assert.equal(result.isError, undefined, JSON.stringify(result)); return JSON.parse(result.content[0].text); };
@@ -595,4 +595,94 @@ test("run_scenario names the datetime input whose value is invalid", async () =>
     assert.match(detail.nextAction, /'startAt'/);
     assert.ok(!result.content[0].text.includes("tomorrow-ish"));
   } finally { await client.close(); await service.stop(); await rm(directory, { recursive: true, force: true }); }
+});
+
+test("failed MCP saves and deletes say what to change instead of blaming the connection", async t => {
+  const directory = await mkdtemp(path.join(tmpdir(), "checkly-mcp-rejected-"));
+  let release: (() => void) | undefined;
+  const api = createServer((_req, res) => { release = () => res.end("{}"); });
+  await new Promise<void>(resolve => api.listen(0, "127.0.0.1", resolve));
+  const workspace = new ApiWorkspace(directory);
+  // What someone else does in the app while the delete dialog is open; the user then approves.
+  let duringConfirm: () => Promise<unknown> = async () => undefined;
+  const service = new ApiMcpService(workspace, undefined, { confirm: async () => { await duringConfirm(); return true; } });
+  const client = new Client({ name: "rejected", version: "1" });
+  const scope = { projectId: randomUUID(), environmentId: randomUUID() }, serverId = randomUUID();
+  const old = "2000-01-01T00:00:00.000Z";
+  const yaml = (name: string, endpoint = "/x") => `name: ${name}\nserver: API\nsteps:\n  - name: 호출\n    api: GET ${endpoint}\n`;
+  const withId = (id: string, source: string) => `id: ${id}\n${source}`;
+  try {
+    await workspace.saveProject({ id: scope.projectId, name: "거절", servers: [{ id: serverId, name: "API" }], environments: [{ id: scope.environmentId, name: "dev", baseUrls: { [serverId]: `http://127.0.0.1:${(api.address() as { port: number }).port}` } }] });
+    await workspace.importSpec({ ...scope, serverId }, JSON.stringify({ openapi: "3.0.3", info: { title: "거절", version: "1" }, paths: { "/x": { get: { responses: { "200": { description: "OK" } } } } } }));
+    const connection = await service.start({ ...scope, permission: "execute" }); assert.ok(connection.enabled);
+    await client.connect(new StreamableHTTPClientTransport(new URL(connection.url), { requestInit: { headers: { Authorization: `Bearer ${connection.token}` } } }));
+    const call = async (name: string, args = {}) => parse(await client.callTool({ name, arguments: args }));
+    const rejected = async (name: string, args: Record<string, unknown>): Promise<{ errorCode: string; nextAction: string; issues?: string[] }> => {
+      const result: any = await client.callTool({ name, arguments: args });
+      assert.equal(result.isError, true, JSON.stringify(result));
+      return JSON.parse(result.content[0].text);
+    };
+
+    // Scenario saves: a lost version, a forgotten version, and content that has to be fixed.
+    const saved = await call("save_scenario", { source: yaml("원본") });
+    const conflict = await rejected("save_scenario", { source: withId(saved.id, yaml("덮어쓰기")), expectedUpdatedAt: old });
+    assert.equal(conflict.errorCode, "VERSION_CONFLICT"); assert.match(conflict.nextAction, /get_scenario/);
+    const unversioned = await rejected("save_scenario", { source: withId(saved.id, yaml("덮어쓰기")) });
+    assert.equal(unversioned.errorCode, "VERSION_REQUIRED"); assert.match(unversioned.nextAction, /expectedUpdatedAt/);
+    const unknownApi = await rejected("save_scenario", { source: yaml("없는 API", "/nope") });
+    assert.equal(unknownApi.errorCode, "INVALID_SCENARIO"); assert.deepEqual(unknownApi.issues, ["호출: GET /nope는 명세에 없는 API입니다"]);
+    const missing = await rejected("save_scenario", { source: "name: 단계 없음\nserver: API\n" });
+    assert.equal(missing.errorCode, "INVALID_SCENARIO"); assert.ok(missing.issues?.some(issue => issue.startsWith("steps")), JSON.stringify(missing));
+    const forward = await rejected("save_scenario", { source: `${yaml("앞 참조")}    query: {id: "{{steps.2.response.body./id}}"}\n` });
+    assert.equal(forward.errorCode, "INVALID_SCENARIO"); assert.match(forward.issues?.[0] ?? "", /앞선 단계/);
+    // Broken YAML is reported without quoting it.
+    const syntax = await rejected("save_scenario", { source: "name: [private-token-do-not-export" });
+    assert.equal(syntax.errorCode, "INVALID_SCENARIO"); assert.ok(!JSON.stringify(syntax).includes("private-token"));
+    const crowded = await rejected("save_scenario", { source: `name: 많은 오류\nserver: API\nsteps:\n${Array.from({ length: 25 }, (_, index) => `  - name: 호출 ${index}\n    api: GET /nope\n`).join("")}` });
+    assert.equal(crowded.issues?.length, 20);
+
+    // Suite saves: which scenarios cannot be used, then the same two version problems.
+    const draft = await workspace.saveScenarioDraft(scope, yaml("초안"), {});
+    const unavailable = await rejected("save_suite", { name: "묶음", scenarioIds: [saved.id, "missing", draft.id], onFailure: "stop" });
+    assert.equal(unavailable.errorCode, "SCENARIO_NOT_FOUND"); assert.deepEqual(unavailable.issues, ["missing", draft.id]);
+    const suite = await call("save_suite", { name: "묶음", scenarioIds: [saved.id], onFailure: "stop" });
+    const suiteEdit = { id: suite.id, name: "덮어쓰기", scenarioIds: [saved.id], onFailure: "stop" };
+    assert.equal((await rejected("save_suite", { ...suiteEdit, expectedUpdatedAt: old })).errorCode, "VERSION_CONFLICT");
+    assert.equal((await rejected("save_suite", suiteEdit)).errorCode, "VERSION_REQUIRED");
+    assert.deepEqual((await workspace.listScenarios(scope.projectId)).map(item => item.name), ["원본", "초안"]);
+    assert.deepEqual((await workspace.listSuites(scope.projectId)).map(item => item.name), ["묶음"]);
+
+    // Saved by someone else after the dialog opened: the approved version is gone, so nothing is deleted.
+    duringConfirm = () => workspace.saveSuite(scope.projectId, { id: suite.id, name: "그 사이 수정", scenarioIds: [saved.id], onFailure: "stop" }, suite.updatedAt);
+    assert.equal((await rejected("delete_suite", { id: suite.id, expectedUpdatedAt: suite.updatedAt })).errorCode, "VERSION_CONFLICT");
+    duringConfirm = () => workspace.saveScenario(scope, withId(saved.id, yaml("그 사이 수정")), {}, saved.updatedAt);
+    assert.equal((await rejected("delete_scenario", { id: saved.id, expectedUpdatedAt: saved.updatedAt })).errorCode, "VERSION_CONFLICT");
+
+    // A spec sync or a run only delays the delete.
+    duringConfirm = async () => undefined;
+    const current = await call("get_scenario", { id: saved.id });
+    const deletion = { id: current.id, expectedUpdatedAt: current.updatedAt };
+    const endSync = workspace.beginSpecSync({ ...scope, serverId });
+    assert.equal((await rejected("delete_scenario", deletion)).errorCode, "PROJECT_BUSY");
+    endSync();
+    const run = workspace.runScenario(scope, current.source, {}, {});
+    for (let i = 0; i < 100 && !release; i++) await new Promise(resolve => setTimeout(resolve, 10));
+    assert.ok(release, "the run did not reach the API");
+    assert.equal((await rejected("delete_scenario", deletion)).errorCode, "RUN_BUSY");
+    release(); await run;
+    assert.deepEqual((await workspace.listScenarios(scope.projectId)).map(item => item.name), ["그 사이 수정", "초안"]);
+    assert.deepEqual((await workspace.listSuites(scope.projectId)).map(item => item.name), ["그 사이 수정"]);
+
+    // A stored scenario that no longer parses is a content problem when running it, too.
+    const broken = t.mock.method(workspace, "listScenarios", async () => [{ ...current, source: "name: 옛 형식\nserver: API\n" }]);
+    try { assert.equal((await rejected("run_scenario", { ...scope, id: current.id })).errorCode, "INVALID_SCENARIO"); }
+    finally { broken.mock.restore(); }
+    assert.deepEqual(await call("delete_scenario", deletion), { id: current.id, deleted: true });
+  } finally { await client.close(); await service.stop(); api.closeAllConnections(); await new Promise<void>(resolve => api.close(() => resolve())); await rm(directory, { recursive: true, force: true }); }
+});
+
+test("typed workspace errors reach the screens without their class name", () => {
+  // Electron sends String(error) and the screens strip only the "Error: " prefix.
+  for (const error of [new ApiBusyError("RUN_BUSY", "이미 실행 중입니다"), new ApiRejectedError("VERSION_CONFLICT", "그 사이 바뀌었습니다")])
+    assert.equal(String(error), `Error: ${error.message}`);
 });
