@@ -10,7 +10,7 @@ import type { ApiTestingBridge } from "../../src/app/api-testing/shared/workspac
 
 async function main() {
   const directory = await mkdtemp(path.join(tmpdir(), "checkly-mcp-desktop-"));
-  const env = { ...process.env, CHECKLY_MCP_CONNECTION_FILE: path.join(directory, "discovery", "connection.json"), CHECKLY_SUPABASE_URL: "", CHECKLY_SUPABASE_ANON_KEY: "", CHECKLY_MCP_CONFIRM_TIMEOUT_MS: "2000" };
+  const env: Record<string, string> = { ...process.env, CHECKLY_MCP_CONNECTION_FILE: path.join(directory, "discovery", "connection.json"), CHECKLY_SUPABASE_URL: "", CHECKLY_SUPABASE_ANON_KEY: "", CHECKLY_MCP_CONFIRM_TIMEOUT_MS: "2000" };
   delete env.ELECTRON_RUN_AS_NODE;
   // Serves both the OpenAPI document and the API the MCP run calls.
   let holdPing = false;
@@ -34,7 +34,7 @@ async function main() {
       // AI 작성 도우미 needs a spec in the environment shown.
       for (const scope of [{ projectId, environmentId }, { projectId, environmentId: stageId }])
         await bridge.importSpec({ ...scope, serverId }, { kind: "url", url: `${apiUrl}/openapi.json` });
-      await bridge.startMcp({ projectId, environmentId: stageId });
+      await bridge.startMcp({ projectId, environmentId: stageId, permission: "execute" });
     }, { projectId, serverId, environmentId, stageId, apiUrl });
     const mcpStatus = () => page.evaluate(() => (window as unknown as { electronAPI: { apiTesting: ApiTestingBridge } }).electronAPI.apiTesting.getMcpStatus());
     const pickEnvironment = async (name: string) => {
@@ -54,6 +54,9 @@ async function main() {
     await expect.poll(mcpStatus).toMatchObject({ enabled: true, projectId, environmentId });
     await expect(page.locator(".api-mcp-chip")).toHaveText("MCP · dev");
     await expect(page.locator(".api-mcp-live")).toHaveText("연결됨 · dev");
+    await expect(page.getByRole("radio", { name: "조회·작성·실행", exact: true })).toBeChecked();
+    await expect(page.getByRole("radio", { name: "조회만", exact: true })).toBeDisabled();
+    expect(await mcpStatus()).toMatchObject({ permission: "execute" });
     await expect(page.getByRole("switch", { name: "MCP 연결", exact: true })).toHaveAttribute("aria-checked", "true");
     await expect(page.getByLabel("MCP 실행 환경", { exact: true })).toHaveCount(0);
     // Registration is folded once connected; it is still there to copy.
@@ -130,7 +133,7 @@ async function main() {
       const bridge = (window as unknown as { electronAPI: { apiTesting: ApiTestingBridge } }).electronAPI.apiTesting;
       await bridge.stopMcp();
       await bridge.importSpec({ projectId, serverId, environmentId }, { kind: "url", url: `${apiUrl}/openapi.json` });
-      await bridge.startMcp({ projectId, environmentId });
+      await bridge.startMcp({ projectId, environmentId, permission: "execute" });
       return bridge.saveScenario({ projectId, environmentId }, "name: MCP 핑\nserver: API\nsteps:\n  - name: 핑\n    api: GET /ping\n    auth: none\n", {});
     }, { projectId, serverId, environmentId, apiUrl });
     const scenario = JSON.parse(((await client.callTool({ name: "get_scenario", arguments: { id: ping.id } })).content as { text: string }[])[0].text);
@@ -143,7 +146,19 @@ async function main() {
     await page.getByRole("tab", { name: "시나리오", exact: true }).click();
     holdPing = true;
     const suiteRun = JSON.parse(((await client.callTool({ name: "run_suite", arguments: { id: suite.id, projectId, environmentId } })).content as { text: string }[])[0].text);
+    for (const [name, id] of [["run_scenario", ping.id], ["run_suite", suite.id]]) {
+      const conflict = await client.callTool({ name, arguments: { id, projectId, environmentId } });
+      expect(conflict.isError).toBe(true);
+      expect(JSON.parse((conflict.content as { text: string }[])[0].text)).toEqual({
+        errorCode: "RUN_BUSY", stage: "scheduling", nextAction: "현재 MCP 실행이 끝난 후 요청하세요.",
+      });
+    }
     await expect.poll(() => !!releasePing).toBe(true);
+    // Running in the app meanwhile explains the conflict in plain words: no IPC prefix or class name.
+    await page.getByLabel("시나리오·스위트 검색").fill("MCP 핑");
+    await page.getByRole("button", { name: "MCP 핑", exact: true }).first().click();
+    await page.getByRole("button", { name: "실행", exact: true }).click();
+    await expect(page.getByText("이 프로젝트에서 이미 실행 중입니다", { exact: true })).toBeVisible();
     await page.getByRole("button", { name: "설정", exact: true }).click();
     holdPing = false;
     releasePing!();
@@ -161,7 +176,7 @@ async function main() {
     app = await launch();
     const restarted = await app.firstWindow();
     await expect.poll(() => restarted.evaluate(() => (window as unknown as { electronAPI: { apiTesting: ApiTestingBridge } }).electronAPI.apiTesting.getMcpStatus()), { timeout: 15_000 })
-      .toMatchObject({ enabled: true, projectId, environmentId });
+      .toMatchObject({ enabled: true, projectId, environmentId, permission: "execute" });
     const afterRestart = await client.callTool({ name: "get_context", arguments: {} });
     expect(afterRestart.isError).toBeUndefined();
     expect(JSON.stringify(afterRestart)).toContain(environmentId);

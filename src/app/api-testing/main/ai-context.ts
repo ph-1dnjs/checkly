@@ -21,8 +21,8 @@ export function specRefResolver(spec: unknown): RefResolver {
 
 const refName = (ref: string) => ref.split("/").pop() ?? ref;
 
-// Deliberately exclude examples/defaults/enums, vendor extensions and runtime data.
-// Preserve property names and the schema shape needed for request/response linking.
+// Deliberately exclude examples/defaults, vendor extensions and runtime data.
+// Preserve property names, allowed values (enum) and the schema shape needed for request/response linking.
 // Local $refs are inlined when a resolver is given; cycles are cut with a marker.
 export function schemaForAi(value: unknown, depth = 0, resolve?: RefResolver, seen: readonly string[] = []): unknown {
   if (typeof value === "boolean") return value;
@@ -38,7 +38,7 @@ export function schemaForAi(value: unknown, depth = 0, resolve?: RefResolver, se
     return typeof source.description === "string" ? { ...resolved, description: source.description } : resolved;
   }
   const out: Record<string, unknown> = {};
-  for (const key of ["type", "format", "description", "required", "nullable", "readOnly", "writeOnly", "minimum", "maximum", "minLength", "maxLength"]) {
+  for (const key of ["type", "format", "description", "enum", "required", "nullable", "readOnly", "writeOnly", "minimum", "maximum", "minLength", "maxLength"]) {
     if (source[key] !== undefined) out[key] = source[key];
   }
   const child = (schema: unknown) => schemaForAi(schema, depth + 1, resolve, seen);
@@ -52,6 +52,38 @@ export function schemaForAi(value: unknown, depth = 0, resolve?: RefResolver, se
     if (Array.isArray(source[key])) out[key] = source[key].map(child);
   }
   return out;
+}
+
+/** Follows a chain of local $refs; undefined when it is missing, external or circular. */
+export function derefSpec(value: unknown, resolve: RefResolver): Record<string, unknown> | undefined {
+  for (let hops = 0; hops < 10; hops++) {
+    if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+    const { $ref } = value as { $ref?: unknown };
+    if (typeof $ref !== "string") return value as Record<string, unknown>;
+    value = resolve($ref);
+  }
+  return undefined;
+}
+
+/** Original schemas of an operation's parameters, keyed "query:status": the imported operation keeps only their type. */
+export function parameterSchemas(spec: unknown, operation: Pick<ApiOperation, "method" | "path">): Map<string, unknown> {
+  const resolve = specRefResolver(spec);
+  const paths = (spec as { paths?: Record<string, unknown> } | undefined)?.paths;
+  const item = paths && Object.hasOwn(paths, operation.path) ? derefSpec(paths[operation.path], resolve) : undefined;
+  const schemas = new Map<string, unknown>();
+  // An operation's own parameter replaces the one shared by the whole path.
+  for (const owner of [item, derefSpec(item?.[operation.method.toLowerCase()], resolve)])
+    for (const raw of Array.isArray(owner?.parameters) ? owner.parameters : []) {
+      const parameter = derefSpec(raw, resolve);
+      if (parameter) schemas.set(`${parameter.in}:${parameter.name}`, parameter.schema);
+    }
+  return schemas;
+}
+
+/** A parameter's schema, when it says more than the type already listed: allowed values, format, list items, object fields. */
+function parameterSchemaForAi(schema: unknown, resolve: RefResolver): { schema?: unknown } {
+  const detail = schemaForAi(schema, 0, resolve) as Record<string, unknown>;
+  return Object.keys(detail).some(key => key !== "type") ? { schema: detail } : {};
 }
 
 function responseForAi(value: Json, resolve?: RefResolver) {
@@ -95,13 +127,16 @@ export function aiCatalogDetails(servers: AiAuthorServer[]) {
     const resolve = specRefResolver(spec);
     return {
     server: serverName,
-    apis: operations.map(operation => ({
-      api: `${operation.method.toUpperCase()} ${operation.path}`,
-      tag: operation.tag, summary: operation.summary, description: operation.description,
-      parameters: operation.parameters.map(({ example: _example, ...parameter }) => parameter),
-      bodyRequired: operation.bodyRequired, bodyMediaType: operation.bodyMediaType ?? (operation.bodySchema !== undefined ? "application/json" : undefined), requestSchema: schemaForAi(operation.bodySchema, 0, resolve),
-      responses: responseForAi(operation.responses, resolve),
-    })),
+    apis: operations.map(operation => {
+      const schemas = parameterSchemas(spec, operation);
+      return {
+        api: `${operation.method.toUpperCase()} ${operation.path}`,
+        tag: operation.tag, summary: operation.summary, description: operation.description,
+        parameters: operation.parameters.map(({ example: _example, ...parameter }) => ({ ...parameter, ...parameterSchemaForAi(schemas.get(`${parameter.location}:${parameter.name}`), resolve) })),
+        bodyRequired: operation.bodyRequired, bodyMediaType: operation.bodyMediaType ?? (operation.bodySchema !== undefined ? "application/json" : undefined), requestSchema: schemaForAi(operation.bodySchema, 0, resolve),
+        responses: responseForAi(operation.responses, resolve),
+      };
+    }),
   }; });
 }
 

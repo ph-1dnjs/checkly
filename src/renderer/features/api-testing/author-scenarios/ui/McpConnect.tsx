@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import type { ApiMcpSetup, ApiMcpSetupFormat, ApiMcpStatus, ApiProject, ApiTestingBridge } from "../../../../../app/api-testing/shared/workspace";
+import type { ApiMcpPermission, ApiMcpSetup, ApiMcpSetupFormat, ApiMcpStatus, ApiProject, ApiTestingBridge } from "../../../../../app/api-testing/shared/workspace";
 import { Button } from "../../../../shared/ui/Button";
 import { Icon } from "../../../../shared/ui/Icon";
 import { Input } from "../../../../shared/ui/Input";
@@ -19,6 +19,7 @@ export function McpConnect({ project, environmentId, bridge, status, onStatus }:
   const [setup, setSetup] = useState<ApiMcpSetup | null>(null);
   const [copied, setCopied] = useState(false);
   const [client, setClient] = useState<ApiMcpSetupFormat>("claude");
+  const [permission, setPermission] = useState<ApiMcpPermission>(status.enabled ? status.permission : "write");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const connected = status.enabled && status.projectId === project.id;
@@ -36,7 +37,7 @@ export function McpConnect({ project, environmentId, bridge, status, onStatus }:
   }, [copied]);
   const change = async () => {
     setBusy(true); setError("");
-    try { onStatus(await (connected ? bridge.stopMcp(project.id) : bridge.startMcp({ projectId: project.id, environmentId }))); }
+    try { onStatus(await (connected ? bridge.stopMcp(project.id) : bridge.startMcp({ projectId: project.id, environmentId, permission }))); }
     catch (e) { setError(errorMessage(e)); }
     finally { setBusy(false); }
   };
@@ -53,6 +54,14 @@ export function McpConnect({ project, environmentId, bridge, status, onStatus }:
       {connected ? <span role="status" className="api-mcp-live"><i aria-hidden="true" />연결됨 · {environmentName}</span> : <span className="api-mcp-off">꺼짐</span>}
     </div>
     <p className="api-field-help">내 AI 앱이 Checkly 명세를 보고 시나리오를 저장·실행합니다. 화면의 API 환경({environmentName})을 따릅니다.</p>
+
+    <fieldset disabled={busy || connected}>
+      <legend>MCP 허용 범위</legend>
+      {([['read', '조회만'], ['write', '조회·작성'], ['execute', '조회·작성·실행']] as const).map(([value, label]) => <label key={value} className="api-check-row">
+        <input type="radio" name={`api-mcp-permission-${project.id}`} checked={(connected ? status.permission : permission) === value} onChange={() => setPermission(value)} />{label}
+      </label>)}
+      <p className="api-field-help">권한을 바꾸려면 연결을 끄고 다시 켜세요. 실행 권한은 실제 API 데이터를 변경할 수 있습니다.</p>
+    </fieldset>
 
     {setup && <details className="api-ai-mcp-setup" open={showSetup}>
       <summary>처음 한 번: AI 앱에 등록</summary>
